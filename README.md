@@ -1,6 +1,7 @@
 # **Badges Tracker**
 
-<img width="1919" height="1017" alt="image" src="https://github.com/user-attachments/assets/4e2112e3-a95b-47dd-bf19-176ee79bec9b" />
+<img width="1918" height="1019" alt="image" src="https://github.com/user-attachments/assets/808d6040-c485-4950-8f5b-046698894514" />
+
 
 
 > **Собирайте бесплатные значки и Twitch Drops, вообще не заходя на Twitch.**  
