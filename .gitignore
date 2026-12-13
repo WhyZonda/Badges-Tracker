@@ -1,0 +1,22 @@
+# Rust / Tauri build artifacts
+/src-tauri/target/
+*.pdb
+*.lib
+*.rlib
+*.exp
+*.dll
+
+# Local runtime state & secrets
+state.json
+data/
+.env
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Badges Tracker.exe is distributed via GitHub Releases, not committed to source
+Badges Tracker.exe

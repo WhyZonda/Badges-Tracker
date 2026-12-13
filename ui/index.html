@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Badges Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="winter.css" />
+</head>
+<body>
+  <!-- Twitch Device Code Registration / Login Gate -->
+  <div id="auth-screen" class="auth-screen">
+    <div class="auth-card-wrap">
+      <div class="auth-card-aura" aria-hidden="true"></div>
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="brand-mark">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7z"/><path d="M5 20h14"/></svg>
+          </div>
+          <div>
+            <div class="brand-title">Badges Tracker <span class="plan-pill">PRO</span></div>
+            <div class="brand-sub">Официальная привязка Twitch</div>
+          </div>
+        </div>
+
+        <div id="gate-start-box" class="gate-box">
+          <div class="gate-intro">
+            <p class="gate-intro-main">Нажми кнопку ниже — появится одноразовый код активации Twitch.</p>
+            <div class="gate-intro-safe has-sec-tip">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>Вход без пароля через официальный Twitch Device Flow — полностью безопасно.</span>
+              <div class="sec-tooltip">
+                <strong>Как работает вход?</strong>
+                <p>Вы подтверждаете одноразовый код на официальном сайте <code>twitch.tv/activate</code>. Приложение не запрашивает пароль, почту или 2FA, а токен хранится только локально на вашем ПК.</p>
+              </div>
+            </div>
+          </div>
+          <button id="btn-gate-start" class="btn-primary full" style="margin-top:18px;">Получить код</button>
+        </div>
+
+        <div id="gate-code-box" class="gate-code-box hidden">
+          <div class="gate-code-label">Твой код активации Twitch</div>
+          <div class="gate-code-val" id="gate-code-val">••••-••••</div>
+          <div class="gate-code-hint" id="gate-code-hint">Ожидаю подтверждения на Twitch...</div>
+          <div class="gate-code-actions">
+            <button id="btn-gate-copy" class="btn-secondary">Копировать код</button>
+            <button id="btn-gate-open" class="btn-primary">Открыть Twitch</button>
+          </div>
+          <button id="btn-gate-retry" class="btn-ghost-xs" style="margin-top:12px;">Запросить новый код</button>
+        </div>
+
+        <div id="auth-error" class="auth-error hidden" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Workspace -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-top" style="position:relative;">
+        <div id="nav-indicator" class="nav-indicator" aria-hidden="true"></div>
+        <div class="brand-row">
+          <div class="brand-mark">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7z"/><path d="M5 20h14"/></svg>
+          </div>
+          <span class="brand-name">Badges Tracker</span>
+          <span class="plan-pill" id="user-plan-pill">PRO</span>
+        </div>
+
+        <div class="nav-group-label">МЕНЮ</div>
+        <nav class="nav-list">
+          <button class="nav-item active" data-tab="overview">
+            <span class="nav-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+              <span>Главное</span>
+            </span>
+          </button>
+
+          <button class="nav-item" data-tab="badges">
+            <span class="nav-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="6"/><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"/></svg>
+              <span>Выбор значков</span>
+            </span>
+            <span class="nav-badge" id="nav-badges-cnt">0</span>
+          </button>
+
+          <button class="nav-item" data-tab="drops">
+            <span class="nav-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/></svg>
+              <span>Twitch Drops</span>
+            </span>
+            <span class="nav-badge" id="nav-drops-cnt">0</span>
+          </button>
+        </nav>
+
+        <div class="nav-group-label" style="margin-top:16px;">СИСТЕМА</div>
+        <nav class="nav-list">
+          <button class="nav-item" data-tab="settings">
+            <span class="nav-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>Настройки</span>
+            </span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div class="profile-card">
+          <div class="profile-head">
+            <div class="avatar-circle" id="user-avatar">W</div>
+            <div class="profile-meta">
+              <div class="profile-name" id="sidebar-username">Пользователь</div>
+              <div class="profile-twitch" id="sidebar-twitch">Twitch не привязан</div>
+            </div>
+          </div>
+          <div class="profile-foot" style="justify-content:flex-end;">
+            <button id="btn-tray" class="btn-ghost-xs" style="width:100%;" title="Свернуть в трей">В трей</button>
+          </div>
+        </div>
+        <button type="button" class="sidebar-version" id="btn-sidebar-version" title="Проверить обновления на GitHub">v1.0.0</button>
+      </div>
+    </aside>
+
+    <!-- Main Panel -->
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="breadcrumb">Badges Tracker <span>/</span> <strong id="crumb-title">Главное</strong></div>
+          <h1 class="page-title" id="welcome-title">С возвращением!</h1>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-bell" class="icon-btn" title="Уведомления о новинках">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span id="bell-badge" class="bell-badge hidden">0</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="notif-popover" class="notif-popover hidden">
+        <div class="notif-title">Уведомления и новинки</div>
+        <div id="notif-list" class="notif-list"></div>
+      </div>
+
+      <!-- Tab: Home (Главное) -->
+      <section id="tab-overview" class="tab-view active">
+        <div class="home-stage" id="home-stage">
+          <div class="home-stage-aura" aria-hidden="true"></div>
+          <div class="home-stage-particles" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span>
+          </div>
+
+          <div class="home-stage-warn hidden" id="home-farm-warn">
+            <span class="warn-dot"></span>
+            <span id="home-farm-warn-text">Сначала выберите цель для сбора</span>
+          </div>
+
+          <div class="home-stage-core">
+            <div class="home-stage-badge" id="home-target-pill">
+              <img id="home-target-icon" class="home-target-icon hidden" alt="" />
+              <span id="home-target-text">Цель не выбрана</span>
+            </div>
+            <div class="home-stage-status" id="miner-state-text">Система готова к работе</div>
+            <div class="home-stage-live" id="watching-list"></div>
+            <div class="home-progress-wrap is-empty" id="home-progress-wrap">
+              <div class="home-progress-track">
+                <div class="home-progress-fill" id="home-progress-fill" style="width:0%"></div>
+              </div>
+              <div class="home-progress-label" id="home-progress-label">0%</div>
+            </div>
+            <div class="home-stage-actions">
+              <button class="home-big-btn primary" id="btn-home-farm">Начать сбор</button>
+              <button class="home-big-btn secondary" id="btn-home-pick">Выбрать значок</button>
+              <button class="home-big-btn secondary" id="btn-home-pick-drops">Выбрать Twitch Drops</button>
+            </div>
+          </div>
+
+          <div class="home-queue-bar hidden" id="home-queue-bar">
+            <div class="hq-head">
+              <span class="hq-title" id="hq-title">Очередь сбора</span>
+              <button type="button" class="btn-ghost-xs" id="btn-hq-clear">Очистить</button>
+            </div>
+            <div class="hq-list" id="home-queue-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Badges Selector -->
+      <section id="tab-badges" class="tab-view">
+        <div class="section-bar">
+          <div class="section-meta" id="badges-summary">Загрузка актуальных значков...</div>
+          <div class="section-actions">
+            <button id="btn-badges-clear" class="btn-secondary">Сбросить выбор</button>
+            <button id="btn-badges-refresh" class="btn-secondary">Обновить</button>
+          </div>
+        </div>
+        <div id="badges-grid" class="badges-grid"></div>
+      </section>
+
+      <!-- Tab: Drops (Game Pages with Live Images) -->
+      <section id="tab-drops" class="tab-view">
+        <div class="section-bar">
+          <div class="section-meta" id="drops-summary">Игровые Twitch Drops</div>
+          <button id="btn-drops-refresh" class="btn-secondary">Обновить Twitch Drops</button>
+        </div>
+
+        <div class="drops-layout">
+          <div class="drops-sidebar-col">
+            <input type="text" id="drops-search-input" class="drops-search-input" placeholder="Поиск игры..." autocomplete="off" />
+            <div id="drops-game-list" class="drops-sidebar-list"></div>
+          </div>
+          <div id="drops-game-detail" class="drops-detail panel">
+            <div class="empty-state">Выбери игру слева, чтобы увидеть все награды и фото.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Settings -->
+      <section id="tab-settings" class="tab-view">
+        <div class="settings-grid">
+          <div class="panel">
+            <div class="panel-title">Аккаунты Twitch</div>
+            <div class="panel-sub" style="margin-bottom:14px;">Device Code авторизация — без ввода пароля Twitch</div>
+            <div id="accounts-list" class="accounts-list"></div>
+            <div id="twitch-auth-box" class="auth-device-box hidden">
+              <div class="device-code-val" id="device-code-text">----</div>
+              <div class="panel-sub" id="device-code-hint">Код скопирован — вставь на twitch.tv/activate</div>
+            </div>
+            <button id="btn-connect-twitch" class="btn-primary" style="margin-top:12px;">Подключить аккаунт Twitch</button>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Настройки приложения и фарма</div>
+            <div class="panel-sub" style="margin-bottom:14px;">Сохраняются автоматически</div>
+            <div class="toggles-col">
+              <label class="toggle-row">
+                <span>Запускать вместе с Windows</span>
+                <span class="switch-label"><input type="checkbox" data-set-key="launch_with_windows" /><span class="switch-ui"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span>Сворачивать в трей по крестику (скрывать с панели задач)</span>
+                <span class="switch-label"><input type="checkbox" data-set-key="close_to_tray" /><span class="switch-ui"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span>Автозапуск фарма при открытии приложения</span>
+                <span class="switch-label"><input type="checkbox" data-set-key="pc_auto_start" /><span class="switch-ui"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span>Автоматически забирать готовые Twitch Drops</span>
+                <span class="switch-label"><input type="checkbox" data-set-key="auto_claim_drops" /><span class="switch-ui"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span>Уведомления о новых значках</span>
+                <span class="switch-label"><input type="checkbox" data-set-key="notify_claims" /><span class="switch-ui"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span>Зимняя новогодняя тема</span>
+                <span class="switch-label"><input type="checkbox" id="toggle-winter-theme" checked /><span class="switch-ui"></span></span>
+              </label>
+            </div>
+            <div class="settings-footer-row" style="margin-top:16px; border-top:1px solid var(--border); padding-top:14px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+              <button id="btn-logout" class="btn-danger">Выйти из аккаунта Twitch</button>
+              <div style="display:flex; align-items:center; gap:10px;">
+                <span class="version-label" id="update-status-msg">Версия v1.0.0</span>
+                <button type="button" id="btn-check-update" class="btn-secondary">Проверить обновления</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Image Zoom Modal -->
+  <div id="preview-modal" class="preview-modal hidden">
+    <div class="preview-modal-card">
+      <div class="preview-modal-head">
+        <strong id="preview-modal-title">Просмотр значка</strong>
+        <button id="btn-close-modal" class="btn-ghost-xs">Закрыть</button>
+      </div>
+      <div id="preview-modal-body" class="preview-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="claim-toast-stack" class="claim-toast-stack"></div>
+
+  <script src="winter.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
