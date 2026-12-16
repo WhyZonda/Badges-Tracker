@@ -44,6 +44,42 @@ struct BadgeDetail {
 
 static DETAIL_CACHE: OnceLock<RwLock<HashMap<String, BadgeDetail>>> = OnceLock::new();
 static COLOR_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+static PLAIN_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn plain_http_client() -> &'static reqwest::Client {
+    PLAIN_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .http1_only()
+            .no_gzip()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn fetch_plain_text(http: &reqwest::Client, url: &str) -> Result<String, String> {
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    for client in [plain_http_client(), http] {
+        if let Ok(resp) = client
+            .get(url)
+            .header("User-Agent", ua)
+            .header("Accept", "text/html,application/json,*/*")
+            .header("Accept-Encoding", "identity")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let s = String::from_utf8_lossy(&bytes).into_owned();
+                    if !s.is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("Не удалось загрузить {}", url))
+}
 
 fn stable_post_id(slug: &str) -> i64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -128,18 +164,7 @@ async fn fetch_badge_detail(http: &reqwest::Client, slug: &str) -> Option<BadgeD
         return Some(hit);
     }
     let url = format!("https://dropsalerts.com/badges/{}", slug);
-    let mut body_opt = None;
-    for _ in 0..2 {
-        if let Ok(resp) = http.get(&url).header("User-Agent", "Mozilla/5.0").send().await {
-            if let Ok(txt) = resp.text().await {
-                if !txt.is_empty() {
-                    body_opt = Some(txt);
-                    break;
-                }
-            }
-        }
-    }
-    let body = body_opt?;
+    let body = fetch_plain_text(http, &url).await.ok()?;
 
     // Locate the object block containing slug:"<slug>"
     let marker = format!("slug:\"{}\"", slug);
@@ -177,16 +202,128 @@ async fn fetch_badge_detail(http: &reqwest::Client, slug: &str) -> Option<BadgeD
     Some(detail)
 }
 
+async fn fetch_from_sunkwi_fallback(http: &reqwest::Client) -> Result<Vec<BadgePost>, String> {
+    let raw = fetch_plain_text(http, "https://drops.sunkwi.com/api/twitch/badges").await?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let arr = val["badges"]
+        .as_array()
+        .ok_or_else(|| "Пустой ответ резервной базы".to_string())?;
+
+    let mut posts = Vec::new();
+    let mut poke_icons = Vec::new();
+    let mut poke_until = String::new();
+    let mut poke_kws: Vec<String> = vec!["pokemon".into(), "pokémon".into(), "piplup".into(), "just chatting".into()];
+
+    for b in arr {
+        let Some(req) = b["requirement"].as_object() else { continue };
+        let subs = req.get("requiredSubs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mins = req.get("requiredMinutes").and_then(|v| v.as_u64()).unwrap_or(0);
+        if subs > 0 || mins == 0 {
+            continue;
+        }
+        let end_at = req.get("endAt").and_then(|v| v.as_str()).unwrap_or("");
+        let (until, expired) = if end_at.is_empty() {
+            ("Активно сейчас".to_string(), false)
+        } else {
+            format_until_msk(end_at)
+        };
+        if expired {
+            continue;
+        }
+        let slug = b["setId"].as_str().unwrap_or("").trim().to_string();
+        let title = b["title"].as_str().unwrap_or(&slug).trim().to_string();
+        let img = b["imageUrl4x"].as_str().unwrap_or("").trim().to_string();
+        if slug.is_empty() || img.is_empty() {
+            continue;
+        }
+        let game = req.get("gameName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let game_low = game.to_lowercase();
+        let is_pokemon = game_low.contains("pokémon")
+            || game_low.contains("pokemon")
+            || matches!(slug.as_str(), "piplup" | "prinplup" | "empoleon");
+        if is_pokemon {
+            poke_icons.push(BadgeIcon { name: title.clone(), image_url: img });
+            poke_kws.push(title.to_lowercase());
+            if poke_until.is_empty() { poke_until = until; }
+            continue;
+        }
+        let how_to = if !game.is_empty() {
+            format!("Смотреть {} · {} мин", game, mins)
+        } else {
+            format!("Смотреть трансляцию · {} мин", mins)
+        };
+        let mut kws = vec![title.to_lowercase(), slug.replace('-', " ")];
+        if !game.is_empty() { kws.push(game_low); }
+        let mut seen = HashSet::new();
+        kws.retain(|k| k.chars().count() >= 3 && seen.insert(k.clone()));
+        posts.push(BadgePost {
+            post_id: stable_post_id(&slug),
+            url: format!("https://dropsalerts.com/badges/{}", slug),
+            published_at: String::new(),
+            kind: "free".into(),
+            title: title.clone(),
+            how_to,
+            until,
+            keywords: kws,
+            image_urls: vec![img.clone()],
+            badge_icons: vec![BadgeIcon { name: title, image_url: img }],
+            accent_color: "#6366f1".into(),
+            owned: false,
+        });
+    }
+    if !poke_icons.is_empty() {
+        let mut seen = HashSet::new();
+        poke_kws.retain(|k| k.chars().count() >= 3 && seen.insert(k.clone()));
+        posts.push(BadgePost {
+            post_id: stable_post_id("pokemon-evolution"),
+            url: "https://dropsalerts.com/badges/piplup".into(),
+            published_at: String::new(),
+            kind: "pokemon".into(),
+            title: format!("Эволюция покемонов ({} знач.)", poke_icons.len()),
+            how_to: "Just Chatting · 20 мин/день (улучшаемый значок)".into(),
+            until: poke_until,
+            keywords: poke_kws,
+            image_urls: poke_icons.iter().map(|i| i.image_url.clone()).collect(),
+            badge_icons: poke_icons,
+            accent_color: "#38bdf8".into(),
+            owned: false,
+        });
+    }
+    if posts.is_empty() {
+        return Err("Резервная база не вернула активных значков".into());
+    }
+    Ok(posts)
+}
+
 pub async fn fetch_free_badge_posts(http: &reqwest::Client) -> Result<Vec<BadgePost>, String> {
-    let body = http
-        .get("https://dropsalerts.com/badges")
-        .header("User-Agent", "Mozilla/5.0")
-        .send()
+    let cache_path = crate::state::resolve_data_dir().join("badges_feed_cache.json");
+    let primary_res = fetch_from_dropsalerts(http).await;
+    let posts = match primary_res {
+        Ok(p) if !p.is_empty() => p,
+        primary_err => match fetch_from_sunkwi_fallback(http).await {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+                    if let Ok(cached) = serde_json::from_str::<Vec<BadgePost>>(&raw) {
+                        if !cached.is_empty() {
+                            return Ok(cached);
+                        }
+                    }
+                }
+                return Err(primary_err.err().unwrap_or_else(|| "Не удалось загрузить базу значков".into()));
+            }
+        },
+    };
+    if let Ok(json) = serde_json::to_string(&posts) {
+        let _ = std::fs::write(&cache_path, json);
+    }
+    Ok(posts)
+}
+
+async fn fetch_from_dropsalerts(http: &reqwest::Client) -> Result<Vec<BadgePost>, String> {
+    let body = fetch_plain_text(http, "https://dropsalerts.com/badges")
         .await
-        .map_err(|e| format!("Не удалось загрузить базу значков: {}", e))?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Не удалось загрузить базу значков: {}", e))?;
 
     struct RawItem {
         end_at: String,
