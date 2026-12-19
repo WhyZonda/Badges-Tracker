@@ -1,22 +1,35 @@
-use badges_tracker_lib::auth::AuthManager;
 use badges_tracker_lib::miner::MinerController;
-use badges_tracker_lib::state::{resolve_data_dir, AppStore, SharedStore};
+use badges_tracker_lib::state::{AppStore, SharedStore};
 use badges_tracker_lib::{dispatch_http_api, AppCtx};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
+
+const ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:8765", "localhost:8765"];
+const ALLOWED_ORIGINS: [&str; 2] = ["http://127.0.0.1:8765", "http://localhost:8765"];
 
 fn resolve_ui_dir() -> PathBuf {
     for p in ["ui", "../ui"] {
         let pb = PathBuf::from(p);
         if pb.join("index.html").exists() {
-            return pb;
+            return pb.canonicalize().unwrap_or(pb);
         }
     }
     PathBuf::from("../ui")
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
 }
 
 async fn handle_conn(mut stream: tokio::net::TcpStream, ctx: Arc<AppCtx>, ui_dir: PathBuf) {
@@ -26,21 +39,51 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, ctx: Arc<AppCtx>, ui_dir
         return;
     }
     let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
+    let (hdr_block, body_str) = match req.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, b),
+        None => (req.as_ref(), ""),
+    };
+
+    // Strict Host check to mitigate DNS rebinding against local dev server
+    if let Some(host) = header_value(hdr_block, "host") {
+        if !ALLOWED_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
+                .await;
+            return;
+        }
+    }
+
+    let first_line = hdr_block.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split(['?', '#']).next().unwrap_or("/");
 
     if method == "POST" && path.starts_with("/api/") {
+        if let Some(origin) = header_value(hdr_block, "origin") {
+            if !ALLOWED_ORIGINS.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
+                    .await;
+                return;
+            }
+        }
+        let ctype = header_value(hdr_block, "content-type").unwrap_or("");
+        if !ctype.to_ascii_lowercase().starts_with("application/json") {
+            let _ = stream
+                .write_all(b"HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 22\r\nConnection: close\r\n\r\nUnsupported Media Type")
+                .await;
+            return;
+        }
         let cmd = path.trim_start_matches("/api/");
-        let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
         let args: Value = serde_json::from_str(body_str.trim()).unwrap_or_else(|_| json!({}));
         let (status, payload) = match dispatch_http_api(&ctx, cmd, args).await {
             Ok(v) => ("200 OK", json!({ "ok": true, "data": v }).to_string()),
             Err(e) => ("400 Bad Request", json!({ "ok": false, "error": e }).to_string()),
         };
         let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
             status,
             payload.len(),
             payload
@@ -53,20 +96,29 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, ctx: Arc<AppCtx>, ui_dir
         "/" | "/index.html" => "index.html",
         p => p.trim_start_matches('/'),
     };
-    let safe = rel.replace("..", "");
-    let file_path = ui_dir.join(&safe);
-    if let Ok(bytes) = tokio::fs::read(&file_path).await {
-        let ctype = if safe.ends_with(".css") {
+    let candidate = ui_dir.join(rel);
+    let Ok(canonical) = candidate.canonicalize() else {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found").await;
+        return;
+    };
+    if !canonical.starts_with(&ui_dir) {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden").await;
+        return;
+    }
+
+    if let Ok(bytes) = tokio::fs::read(&canonical).await {
+        let name = canonical.to_string_lossy();
+        let ctype = if name.ends_with(".css") {
             "text/css; charset=utf-8"
-        } else if safe.ends_with(".js") {
+        } else if name.ends_with(".js") {
             "application/javascript; charset=utf-8"
-        } else if safe.ends_with(".png") {
+        } else if name.ends_with(".png") {
             "image/png"
         } else {
             "text/html; charset=utf-8"
         };
         let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
             ctype,
             bytes.len()
         );
@@ -80,7 +132,6 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, ctx: Arc<AppCtx>, ui_dir
 #[tokio::main]
 async fn main() {
     let store: SharedStore = Arc::new(RwLock::new(AppStore::load()));
-    let auth = Arc::new(Mutex::new(AuthManager::load(&resolve_data_dir())));
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -88,7 +139,7 @@ async fn main() {
     let miner = MinerController::new(store.clone(), http.clone(), None);
     let badges_cache = Arc::new(RwLock::new(None));
     let drops_cache = Arc::new(RwLock::new(None));
-    let ctx = Arc::new(AppCtx { store, auth, miner, http, badges_cache, drops_cache });
+    let ctx = Arc::new(AppCtx { store, miner, http, badges_cache, drops_cache });
     ctx.spawn_prefetch();
     let ui_dir = resolve_ui_dir();
 

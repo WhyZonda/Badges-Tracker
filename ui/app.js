@@ -48,7 +48,17 @@ function esc(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function safeUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s) || /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(s)) {
+    return esc(s);
+  }
+  return "";
 }
 
 function fmtDur(sec) {
@@ -349,7 +359,7 @@ async function refreshSnapshot() {
   const avEl = document.getElementById("user-avatar");
   if (avEl) {
     if (acc.profile_image_url) {
-      avEl.innerHTML = `<img class="avatar-img" src="${esc(acc.profile_image_url)}" alt="${esc(displayName)}" />`;
+      avEl.innerHTML = `<img class="avatar-img" src="${safeUrl(acc.profile_image_url)}" alt="${esc(displayName)}" />`;
     } else {
       avEl.textContent = displayName.slice(0, 1).toUpperCase();
     }
@@ -516,7 +526,7 @@ function renderHomeQueue(st, rt) {
       return `
       <div class="hq-chip ${q.isNow ? "active" : isNoStream ? "no-stream" : ""}"${tipAttr}>
         <span class="hq-num">${i + 1}</span>
-        ${q.icon ? `<img class="hq-icon" src="${esc(q.icon)}" alt="" />` : ""}
+        ${q.icon ? `<img class="hq-icon" src="${safeUrl(q.icon)}" alt="" />` : ""}
         <span class="hq-name" title="${esc(q.name)}">${esc(q.name)}</span>
         <span class="hq-state">${stateText}</span>
         <button type="button" class="hq-del" data-hq-kind="${esc(q.kind)}" data-hq-id="${esc(q.id)}" title="Убрать из очереди">×</button>
@@ -640,7 +650,7 @@ async function loadHomeUnfinishedDrops() {
         return `
           <div class="unf-card">
             <div class="unf-head">
-              ${iconUrl ? `<img class="unf-icon ${isBadge ? "badge" : ""}" src="${esc(iconUrl)}" loading="lazy" alt="" />` : `<div class="unf-icon"></div>`}
+              ${iconUrl ? `<img class="unf-icon ${isBadge ? "badge" : ""}" src="${safeUrl(iconUrl)}" loading="lazy" alt="" />` : `<div class="unf-icon"></div>`}
               <div class="unf-meta">
                 <div class="unf-title">${esc(c.name)}</div>
                 <div class="unf-kind-row">
@@ -726,7 +736,7 @@ function renderWatchingCards(watching, acc) {
   }
 }
 
-window.openTwitch = (login) => invoke("open_external_url", { url: `https://www.twitch.tv/${login}` });
+window.openTwitch = (login) => invoke("open_external_url", { url: `https://www.twitch.tv/${encodeURIComponent(String(login || "").replace(/^@/, ""))}` });
 
 function renderTelemetryChart(hist) {
   const svg = document.getElementById("telemetry-svg");
@@ -895,14 +905,14 @@ function renderBadgesGrid() {
             .map(
               (ic) => `
             <div class="badge-icon-item">
-              <img class="badge-icon-png" src="${esc(ic.image_url)}" loading="lazy" alt="${esc(ic.name)}" />
+              <img class="badge-icon-png" src="${safeUrl(ic.image_url)}" loading="lazy" alt="${esc(ic.name)}" />
               <span class="badge-icon-label" title="${esc(ic.name)}">${esc(ic.name)}</span>
             </div>`
             )
             .join("") +
           (icons.length > 4 ? `<span class="tag-picked" style="align-self:center;">+${icons.length - 4}</span>` : "");
       } else if (p.image_urls?.length) {
-        showcaseHtml = `<img class="badge-promo-fallback" src="${esc(p.image_urls[0])}" loading="lazy" alt="" />`;
+        showcaseHtml = `<img class="badge-promo-fallback" src="${safeUrl(p.image_urls[0])}" loading="lazy" alt="" />`;
       } else {
         showcaseHtml = `<span style="color:var(--muted);font-size:12px;">Нет превью</span>`;
       }
@@ -1048,7 +1058,7 @@ function openBadgePreviewModal(post) {
 
   const renderIconBox = (ic, idx) => `
       <div class="native-icon-box ${idx === curIdx ? "active" : ""} ${ic.owned ? "is-owned" : ""}" data-chat-idx="${idx}" title="${esc(ic.name)}${ic.owned ? " (получен)" : ""}">
-        <img src="${esc(ic.image_url)}" alt="${esc(ic.name)}" />
+        <img src="${safeUrl(ic.image_url)}" alt="${esc(ic.name)}" />
         ${ic.owned ? `<span class="native-owned-check" aria-hidden="true">✓</span>` : ""}
       </div>`;
 
@@ -1124,7 +1134,7 @@ function openBadgePreviewModal(post) {
         <div class="native-chat-label">${icons.length > 1 ? "Предпросмотр улучшений в чате Twitch (нажми на иконку)" : "Предпросмотр в чате Twitch"}</div>
         <div class="native-chat-preview">
           <span class="native-chat-time">${nowStr}</span>
-          ${icons[curIdx]?.image_url ? `<img id="modal-chat-badge-img" src="${esc(icons[curIdx].image_url)}" alt="" />` : ""}
+          ${icons[curIdx]?.image_url ? `<img id="modal-chat-badge-img" src="${safeUrl(icons[curIdx].image_url)}" alt="" />` : ""}
           <span class="native-chat-user" style="color:${esc(accent)}">${esc(chatUser)}:</span>
           <span>Какой красивый значок</span>
         </div>
@@ -1249,7 +1259,7 @@ function renderDropsPane() {
           : "";
       return `
         <button class="game-row-btn ${idx === selectedGameIdx ? "active" : ""}" data-gidx="${idx}" data-game-row="${esc(g.game_name.toLowerCase())}">
-          ${thumb ? `<img class="game-mini-img" src="${esc(thumb)}" loading="lazy" alt="" />` : `<div class="game-mini-img"></div>`}
+          ${thumb ? `<img class="game-mini-img" src="${safeUrl(thumb)}" loading="lazy" alt="" />` : `<div class="game-mini-img"></div>`}
           <div class="game-row-meta">
             <div class="game-row-title">${esc(g.game_name)}</div>
             <div class="game-row-sub">${st} · ${g.rewards.length} нагр.</div>
@@ -1324,10 +1334,10 @@ function renderDropsDetail(grp) {
   const idleLabel = hasQueue ? "Добавить в очередь" : "Начать сбор";
   const btnLabel = watchingThis ? "Собирается" : isTarget ? `В очереди · #${qIdx + 1}` : idleLabel;
   detailEl.innerHTML = `
-    ${heroImg ? `<div class="game-hero-glow" style="background-image:url('${esc(heroImg)}')"></div>` : ""}
+    ${heroImg ? `<div class="game-hero-glow" style="background-image:url('${safeUrl(heroImg)}')"></div>` : ""}
     <div class="game-hero">
       <div class="game-hero-left">
-        ${heroImg ? `<img class="game-hero-art" src="${esc(heroImg)}" alt="" />` : ""}
+        ${heroImg ? `<img class="game-hero-art" src="${safeUrl(heroImg)}" alt="" />` : ""}
         <div>
           <div class="panel-title" style="font-size:17px;">${esc(grp.game_name)}</div>
           <div class="panel-sub">${esc(grp.camp_names.slice(0, 2).join(", "))} · до ${fmtEnd(grp.end_raw)}</div>
@@ -1342,7 +1352,7 @@ function renderDropsDetail(grp) {
         .map(
           (r) => `
         <div class="reward-card ${r.claimed ? "claimed" : ""}">
-          ${r.image_url ? `<img class="reward-img" src="${esc(r.image_url)}" loading="lazy" alt="" />` : `<div class="reward-img"></div>`}
+          ${r.image_url ? `<img class="reward-img" src="${safeUrl(r.image_url)}" loading="lazy" alt="" />` : `<div class="reward-img"></div>`}
           <div class="reward-name">${esc(r.name)}</div>
           <span class="reward-pill">${esc(r.badge_text)}</span>
         </div>
@@ -1393,7 +1403,7 @@ async function loadChatBadges() {
         return `
           <div class="chat-badge-card ${eq ? "equipped" : ""}">
             <div class="chat-badge-left">
-              ${b.image_url ? `<img class="chat-badge-img" src="${esc(b.image_url)}" loading="lazy" alt="" />` : ""}
+              ${b.image_url ? `<img class="chat-badge-img" src="${safeUrl(b.image_url)}" loading="lazy" alt="" />` : ""}
               <div class="chat-badge-title">${esc(b.title)}</div>
             </div>
             <button class="${eq ? "btn-secondary" : "btn-primary"}" ${eq ? "disabled" : ""} data-equip='${esc(JSON.stringify(b))}'>
@@ -1578,7 +1588,7 @@ function setSidebarUpdateState(res) {
     latestUpdateInfo = null;
     svBtn.classList.remove("has-update");
     svBtn.title = "Проверить обновления на GitHub";
-    svTxt.textContent = `v${res?.current_version || "2.0.0"}`;
+    svTxt.textContent = `v${res?.current_version || "2.0.1"}`;
   }
 }
 
@@ -1598,7 +1608,7 @@ async function checkGithubUpdate(manual = false) {
       if (msgEl) msgEl.textContent = `Доступна v${res.latest_version} (текущая v${res.current_version})`;
       updatePromptShown = true;
     } else if (manual && msgEl) {
-      msgEl.textContent = `Актуальная версия v${res?.current_version || "2.0.0"}`;
+      msgEl.textContent = `Актуальная версия v${res?.current_version || "2.0.1"}`;
     }
   } catch {
     if (manual && msgEl) msgEl.textContent = "Не удалось проверить обновления";
