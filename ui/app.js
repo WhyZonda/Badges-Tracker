@@ -441,7 +441,6 @@ async function refreshSnapshot() {
   updateBadgesSelectionInPlace();
   updateDropsButtonInPlace();
   renderNotifications(rt.notifications || [], rt.unread_notifications || 0);
-  renderClaimToasts(rt.claimed_toasts || []);
   renderSettingsState(snapshot);
 }
 

@@ -105,20 +105,24 @@ fn drop_progress_for(camp: &Value, inventory: &Value) -> Option<DropProgressLive
         .as_array()
         .and_then(|a| a.iter().find(|c| c["id"].as_str() == Some(cid)));
     let drops = inv_c.map(TwitchClient::free_drops).unwrap_or_else(|| TwitchClient::free_drops(camp));
+    let mut best: Option<DropProgressLive> = None;
     for d in drops {
         let claimed = d["self"]["isClaimed"].as_bool().unwrap_or(false);
         let req = d["requiredMinutesWatched"].as_u64().unwrap_or(0) as u32;
         let cur = d["self"]["currentMinutesWatched"].as_u64().unwrap_or(0) as u32;
         if !claimed && req > 0 {
-            let name = d["name"]
-                .as_str()
-                .or_else(|| d["benefitEdges"].as_array().and_then(|a| a.first()).and_then(|e| e["benefit"]["name"].as_str()))
-                .unwrap_or("Дропс")
-                .to_string();
-            return Some(DropProgressLive { name, current: cur, required: req });
+            let replace = best.as_ref().map(|b| req > b.required).unwrap_or(true);
+            if replace {
+                let name = d["name"]
+                    .as_str()
+                    .or_else(|| d["benefitEdges"].as_array().and_then(|a| a.first()).and_then(|e| e["benefit"]["name"].as_str()))
+                    .unwrap_or("Дропс")
+                    .to_string();
+                best = Some(DropProgressLive { name, current: cur, required: req });
+            }
         }
     }
-    None
+    best
 }
 
 fn refresh_live_progress(targets: &mut [LiveTarget], inventory: &Value) {
@@ -127,14 +131,24 @@ fn refresh_live_progress(targets: &mut [LiveTarget], inventory: &Value) {
         let Some(campaign_id) = target.campaign_id.as_deref() else { continue; };
         let Some(campaign) = campaigns.iter().find(|c| c["id"].as_str() == Some(campaign_id)) else { continue; };
         let Some(progress) = target.drop_progress.as_mut() else { continue; };
+        let mut best: Option<(u32, u32)> = None;
         for drop in TwitchClient::free_drops(campaign) {
+            let claimed = drop["self"]["isClaimed"].as_bool().unwrap_or(false);
             let current = drop["self"]["currentMinutesWatched"].as_u64().unwrap_or(0) as u32;
-            let required = drop["requiredMinutesWatched"].as_u64().unwrap_or(progress.required as u64) as u32;
-            if required == progress.required || progress.required == 0 {
-                progress.current = current;
-                progress.required = required;
-                break;
+            let required = drop["requiredMinutesWatched"].as_u64().unwrap_or(0) as u32;
+            if !claimed && required > 0 {
+                if required == progress.required {
+                    best = Some((current, required));
+                    break;
+                }
+                if best.map(|b| required > b.1).unwrap_or(true) {
+                    best = Some((current, required));
+                }
             }
+        }
+        if let Some((cur, req)) = best {
+            progress.current = cur;
+            progress.required = req;
         }
     }
 }
@@ -354,7 +368,6 @@ impl MinerController {
                         s.data.lifetime_stats.drops_claimed += 1;
                         let msg = format!("Забрана награда: {} — {}", cname, dname);
                         s.add_log(&msg);
-                        s.runtime.claimed_toasts.push(format!("{} — {}", cname, dname));
                         s.save();
                     }
                 }

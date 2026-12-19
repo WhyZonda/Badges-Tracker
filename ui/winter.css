@@ -14,7 +14,7 @@ body.theme-winter .workspace {
     radial-gradient(60% 40% at 80% 0%, rgba(56, 189, 248, 0.08) 0%, transparent 70%),
     radial-gradient(50% 45% at 15% 95%, rgba(99, 102, 241, 0.07) 0%, transparent 70%);
 }
-body.theme-winter .workspace > *:not(.winter-snow):not(.winter-stars):not(.winter-garland) {
+body.theme-winter .workspace > *:not(.winter-snow):not(.winter-stars):not(.winter-garland):not(.notif-popover) {
   position: relative;
   z-index: 2;
 }
