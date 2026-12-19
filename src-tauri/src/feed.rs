@@ -295,23 +295,214 @@ async fn fetch_from_sunkwi_fallback(http: &reqwest::Client) -> Result<Vec<BadgeP
     Ok(posts)
 }
 
+static RE_OBJ_MINS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\d+)\s*(min|minute|minutes|hour|hours|hr|hrs)").unwrap());
+
+fn extract_categories_str(cat_val: &serde_json::Value) -> (String, Vec<String>) {
+    if let Some(s) = cat_val.as_str() {
+        let t = s.trim().to_string();
+        let list = if t.is_empty() { Vec::new() } else { vec![t.clone()] };
+        return (t, list);
+    }
+    if let Some(arr) = cat_val.as_array() {
+        let list: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let first = list
+            .iter()
+            .find(|c| !matches!(c.to_lowercase().as_str(), "just chatting" | "special events" | "irl" | "djs" | "art"))
+            .or_else(|| list.first())
+            .cloned()
+            .unwrap_or_default();
+        return (first, list);
+    }
+    (String::new(), Vec::new())
+}
+
+fn parse_objective_minutes(obj: &str) -> Option<u32> {
+    let cap = RE_OBJ_MINS.captures(obj)?;
+    let num = cap[1].parse::<u32>().ok()?;
+    let unit = cap[2].to_lowercase();
+    if unit.starts_with('h') {
+        Some(num * 60)
+    } else {
+        Some(num)
+    }
+}
+
+async fn fetch_from_badges_news(http: &reqwest::Client) -> Result<Vec<BadgePost>, String> {
+    let raw = fetch_plain_text(http, "https://badges.news/data/badges-public.json").await?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let arr = val["badges"]
+        .as_array()
+        .ok_or_else(|| "Пустой ответ badges.news".to_string())?;
+
+    let mut posts = Vec::new();
+    let mut poke_icons = Vec::new();
+    let mut poke_until = String::new();
+    let mut poke_kws: Vec<String> = vec!["pokemon".into(), "pokémon".into(), "piplup".into(), "just chatting".into()];
+    let mut recap_icons = Vec::new();
+    let mut recap_until = String::new();
+
+    for b in arr {
+        let status = b["status"].as_str().unwrap_or("");
+        let cost = b["cost"].as_str().unwrap_or("");
+        if status != "active" || cost != "free" {
+            continue;
+        }
+        let slug = b["slug"].as_str().unwrap_or("").trim().to_string();
+        let title = b["title"].as_str().unwrap_or(&slug).trim().to_string();
+        let img = b["icon4x"].as_str().unwrap_or("").trim().to_string();
+        if slug.is_empty() || img.is_empty() {
+            continue;
+        }
+        let end_iso = b["endIso"].as_str().unwrap_or("");
+        let (until, expired) = if end_iso.is_empty() {
+            ("Активно сейчас".to_string(), false)
+        } else {
+            format_until_msk(end_iso)
+        };
+        if expired {
+            continue;
+        }
+
+        let (game, all_cats) = extract_categories_str(&b["categories"]);
+        let title_low = title.to_lowercase();
+        let all_cats_low = all_cats.join(" ").to_lowercase();
+
+        let is_pokemon = all_cats_low.contains("pokémon")
+            || all_cats_low.contains("pokemon")
+            || matches!(
+                slug.as_str(),
+                "piplup" | "prinplup" | "empoleon" | "pikachu" | "charmeleon" | "wartortle"
+                | "ivysaur" | "charizard" | "blastoise" | "venusaur" | "haunter" | "gengar"
+                | "munchlax" | "psyduck" | "slowpoke" | "golduck" | "slowbro" | "snorlax"
+            );
+        if is_pokemon {
+            poke_icons.push(BadgeIcon { name: title.clone(), image_url: img });
+            poke_kws.push(title_low);
+            if poke_until.is_empty() { poke_until = until; }
+            continue;
+        }
+
+        if slug.contains("recap") || title_low.contains("recap") {
+            recap_icons.push(BadgeIcon { name: title.clone(), image_url: img });
+            if recap_until.is_empty() { recap_until = until; }
+            continue;
+        }
+
+        let obj = b["objectives"].as_str().unwrap_or("");
+        let mins = parse_objective_minutes(obj);
+        let how_to = match (game.is_empty(), mins) {
+            (false, Some(m)) => format!("Смотреть {} · {} мин", game, m),
+            (true, Some(m)) => format!("Смотреть трансляцию · {} мин", m),
+            (false, None) => format!("Смотреть {}", game),
+            (true, None) => "Смотреть подходящую трансляцию".to_string(),
+        };
+
+        let mut kws = vec![title_low, slug.replace('-', " ")];
+        for c in &all_cats {
+            kws.push(c.to_lowercase());
+        }
+        let mut seen = HashSet::new();
+        kws.retain(|k| k.chars().count() >= 3 && seen.insert(k.clone()));
+
+        posts.push(BadgePost {
+            post_id: stable_post_id(&slug),
+            url: b["url"].as_str().unwrap_or("https://badges.news/").to_string(),
+            published_at: String::new(),
+            kind: "free".into(),
+            title: title.clone(),
+            how_to,
+            until,
+            keywords: kws,
+            image_urls: vec![img.clone()],
+            badge_icons: vec![BadgeIcon { name: title, image_url: img }],
+            accent_color: "#6366f1".into(),
+            owned: false,
+        });
+    }
+
+    if !recap_icons.is_empty() {
+        posts.push(BadgePost {
+            post_id: stable_post_id("twitch-recap"),
+            url: "https://badges.news/badge/gold-recap/".into(),
+            published_at: String::new(),
+            kind: "free".into(),
+            title: format!("Twitch Recap ({} знач.)", recap_icons.len()),
+            how_to: "Смотреть любую трансляцию на Twitch".into(),
+            until: recap_until,
+            keywords: vec!["twitch recap".into(), "annual recap".into(), "recap".into()],
+            image_urls: recap_icons.iter().map(|i| i.image_url.clone()).collect(),
+            badge_icons: recap_icons,
+            accent_color: "#a855f7".into(),
+            owned: false,
+        });
+    }
+
+    if !poke_icons.is_empty() {
+        let mut seen = HashSet::new();
+        poke_kws.retain(|k| k.chars().count() >= 3 && seen.insert(k.clone()));
+        posts.push(BadgePost {
+            post_id: stable_post_id("pokemon-evolution"),
+            url: "https://badges.news/badge/piplup/".into(),
+            published_at: String::new(),
+            kind: "pokemon".into(),
+            title: format!("Эволюция покемонов ({} знач.)", poke_icons.len()),
+            how_to: "Just Chatting · 20 мин/день (улучшаемый значок)".into(),
+            until: poke_until,
+            keywords: poke_kws,
+            image_urls: poke_icons.iter().map(|i| i.image_url.clone()).collect(),
+            badge_icons: poke_icons,
+            accent_color: "#38bdf8".into(),
+            owned: false,
+        });
+    }
+
+    if posts.is_empty() {
+        return Err("В badges.news не найдено активных значков".into());
+    }
+
+    let mut color_tasks = Vec::new();
+    for (idx, p) in posts.iter().enumerate() {
+        if let Some(u) = p.badge_icons.first().map(|i| i.image_url.clone()) {
+            let h = http.clone();
+            color_tasks.push(tokio::spawn(async move {
+                (idx, sample_badge_accent_color(&h, &u).await)
+            }));
+        }
+    }
+    for task in color_tasks {
+        if let Ok((idx, Some(hex))) = task.await {
+            if let Some(p) = posts.get_mut(idx) {
+                p.accent_color = hex;
+            }
+        }
+    }
+    Ok(posts)
+}
+
 pub async fn fetch_free_badge_posts(http: &reqwest::Client) -> Result<Vec<BadgePost>, String> {
     let cache_path = crate::state::resolve_data_dir().join("badges_feed_cache.json");
-    let primary_res = fetch_from_dropsalerts(http).await;
+    let primary_res = fetch_from_badges_news(http).await;
     let posts = match primary_res {
         Ok(p) if !p.is_empty() => p,
-        primary_err => match fetch_from_sunkwi_fallback(http).await {
+        primary_err => match fetch_from_dropsalerts(http).await {
             Ok(p) if !p.is_empty() => p,
-            _ => {
-                if let Ok(raw) = std::fs::read_to_string(&cache_path) {
-                    if let Ok(cached) = serde_json::from_str::<Vec<BadgePost>>(&raw) {
-                        if !cached.is_empty() {
-                            return Ok(cached);
+            _ => match fetch_from_sunkwi_fallback(http).await {
+                Ok(p) if !p.is_empty() => p,
+                _ => {
+                    if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+                        if let Ok(cached) = serde_json::from_str::<Vec<BadgePost>>(&raw) {
+                            if !cached.is_empty() {
+                                return Ok(cached);
+                            }
                         }
                     }
+                    return Err(primary_err.err().unwrap_or_else(|| "Не удалось загрузить базу значков".into()));
                 }
-                return Err(primary_err.err().unwrap_or_else(|| "Не удалось загрузить базу значков".into()));
-            }
+            },
         },
     };
     if let Ok(json) = serde_json::to_string(&posts) {
