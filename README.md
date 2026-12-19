@@ -1,6 +1,6 @@
 # **Badges Tracker**
 
-<img width="1918" height="1019" alt="image" src="https://github.com/user-attachments/assets/808d6040-c485-4950-8f5b-046698894514" />
+<img width="1920" height="1080" alt="Badges Tracker preview" src="https://github.com/user-attachments/assets/24c64fb5-3d0a-46f4-bc9b-cd7b09c46466" />
 
 
 
