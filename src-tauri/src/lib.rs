@@ -125,6 +125,7 @@ pub struct AppSnapshot {
     pub pc_auto_start: bool,
     pub close_to_tray: bool,
     pub launch_with_windows: bool,
+    pub ui_theme: String,
     pub logs: Vec<String>,
     pub minute_history: Vec<u32>,
     pub ram_mb: u64,
@@ -142,7 +143,7 @@ pub struct TwitchAccountPublic {
     pub owned_badges_count: usize,
 }
 
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = "2.0.0";
 // Set your GitHub repository slug here before publishing (e.g. "username/BadgesTracker"):
 pub const GITHUB_REPO: &str = "WhyZonda/Badges-Tracker";
 
@@ -165,6 +166,7 @@ pub struct SettingsPatch {
     pub pc_auto_start: Option<bool>,
     pub close_to_tray: Option<bool>,
     pub launch_with_windows: Option<bool>,
+    pub ui_theme: Option<String>,
     pub notify_claims: Option<bool>,
     pub notify_mode: Option<String>,
     pub auto_farm_badges: Option<bool>,
@@ -279,6 +281,7 @@ pub async fn svc_get_snapshot(ctx: &AppCtx) -> Result<AppSnapshot, String> {
         pc_auto_start: s.data.pc_auto_start,
         close_to_tray: s.data.close_to_tray,
         launch_with_windows: s.data.launch_with_windows,
+        ui_theme: if s.data.ui_theme.is_empty() { "obsidian".to_string() } else { s.data.ui_theme.clone() },
         logs: s.data.logs.iter().rev().take(20).cloned().collect(),
         minute_history: s.data.minute_history.clone(),
         ram_mb: current_ram_mb(),
@@ -846,6 +849,11 @@ pub async fn svc_update_settings(ctx: &AppCtx, patch: SettingsPatch) -> Result<(
             s.data.launch_with_windows = v;
             apply_windows_autostart(v);
         }
+        if let Some(v) = patch.ui_theme {
+            if matches!(v.as_str(), "obsidian" | "midnight" | "oled") {
+                s.data.ui_theme = v;
+            }
+        }
         if let Some(acc) = s.active_account_mut() {
             if let Some(v) = patch.notify_claims { acc.settings.notify_claims = v; }
             if let Some(v) = patch.notify_mode {
@@ -1176,6 +1184,11 @@ pub async fn dispatch_http_api(ctx: &AppCtx, cmd: &str, args: Value) -> Result<V
             Ok(json!(null))
         }
         "check_github_update" => Ok(serde_json::to_value(svc_check_github_update(ctx).await).map_err(|e| e.to_string())?),
+        "download_and_apply_update" => {
+            let ver = args["version"].as_str().unwrap_or("");
+            svc_download_and_apply_update(ctx, ver).await?;
+            Ok(json!(true))
+        }
         _ => Err(format!("Unknown command: {}", cmd)),
     }
 }
@@ -1254,8 +1267,98 @@ async fn poll_twitch_auth(ctx: State<'_, AppCtx>, device_code: String) -> Result
 async fn switch_twitch_account(ctx: State<'_, AppCtx>, user_id: String) -> Result<(), String> { svc_switch_twitch_account(&ctx, &user_id).await }
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> { svc_open_url(&url); Ok(()) }
+pub async fn svc_download_and_apply_update(_ctx: &AppCtx, version: &str) -> Result<(), String> {
+    let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+    if clean_ver.is_empty() {
+        return Err("Не указана версия обновления".into());
+    }
+    let candidates = [
+        format!("https://github.com/{}/releases/download/v{}/Badges.Tracker.exe", GITHUB_REPO, clean_ver),
+        format!("https://github.com/{}/releases/download/v{}/Badges%20Tracker.exe", GITHUB_REPO, clean_ver),
+        format!("https://github.com/{}/releases/download/{}/Badges.Tracker.exe", GITHUB_REPO, clean_ver),
+        format!("https://github.com/{}/releases/download/{}/Badges%20Tracker.exe", GITHUB_REPO, clean_ver),
+    ];
+
+    let dl_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut exe_bytes: Option<Vec<u8>> = None;
+    for url in candidates {
+        if let Ok(resp) = dl_http
+            .get(&url)
+            .header("User-Agent", format!("BadgesTracker/{}", APP_VERSION))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    // Basic sanity check: valid Windows PE ("MZ") and > 1 MB
+                    if bytes.len() > 1_000_000 && bytes.starts_with(b"MZ") {
+                        exe_bytes = Some(bytes.to_vec());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(bytes) = exe_bytes else {
+        return Err("Не удалось скачать файл обновления с GitHub".into());
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if current_exe.to_string_lossy().to_lowercase().contains("web_dev") {
+            return Err("Автообновление доступно только в собранном Badges Tracker.exe".into());
+        }
+        let temp_dir = std::env::temp_dir();
+        let same_dir_new = current_exe
+            .parent()
+            .map(|p| p.join(".BadgesTracker_update.exe.tmp"));
+        let new_exe = match same_dir_new {
+            Some(ref p) if std::fs::write(p, &bytes).is_ok() => p.clone(),
+            _ => {
+                let fallback = temp_dir.join("BadgesTracker_update.exe");
+                std::fs::write(&fallback, &bytes).map_err(|e| e.to_string())?;
+                fallback
+            }
+        };
+        let bat_path = temp_dir.join("BadgesTracker_apply_update.cmd");
+
+        let bat = format!(
+            "@echo off\r\nchcp 65001 > nul\r\nset /a tries=0\r\n:retry\r\nset /a tries+=1\r\nping 127.0.0.1 -n 2 > nul\r\nmove /Y \"{}\" \"{}\" > nul 2>&1\r\nif not errorlevel 1 goto launch\r\ncopy /Y \"{}\" \"{}\" > nul 2>&1\r\nif not errorlevel 1 goto cleanup\r\nif %tries% LSS 10 goto retry\r\ngoto launch\r\n:cleanup\r\ndel /F /Q \"{}\" > nul 2>&1\r\n:launch\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
+            new_exe.display(),
+            current_exe.display(),
+            new_exe.display(),
+            current_exe.display(),
+            new_exe.display(),
+            current_exe.display(),
+        );
+        std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
+        std::process::Command::new("cmd")
+            .args(["/C", &bat_path.to_string_lossy()])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            std::process::exit(0);
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn check_github_update(ctx: State<'_, AppCtx>) -> Result<UpdateCheckRes, String> { Ok(svc_check_github_update(&ctx).await) }
+#[tauri::command]
+async fn download_and_apply_update(ctx: State<'_, AppCtx>, version: String) -> Result<(), String> {
+    svc_download_and_apply_update(&ctx, &version).await
+}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -1420,6 +1523,7 @@ pub fn run() {
             switch_twitch_account,
             open_external_url,
             check_github_update,
+            download_and_apply_update,
         ])
         .run(tauri::generate_context!())
         .expect("error running Badges Tracker");

@@ -221,7 +221,7 @@ document.getElementById("global-search")?.addEventListener("input", (e) => {
   if (currentTab === "drops") renderDropsPane();
 });
 
-document.getElementById("btn-tray").addEventListener("click", () => invoke("hide_to_tray"));
+document.getElementById("btn-tray")?.addEventListener("click", () => invoke("hide_to_tray"));
 
 document.getElementById("btn-home-pick")?.addEventListener("click", () => switchTab("badges"));
 document.getElementById("btn-home-pick-drops")?.addEventListener("click", () => switchTab("drops"));
@@ -442,6 +442,9 @@ async function refreshSnapshot() {
   updateDropsButtonInPlace();
   renderNotifications(rt.notifications || [], rt.unread_notifications || 0);
   renderSettingsState(snapshot);
+  if (snapshot?.ui_theme && typeof window.applySavedTheme === "function") {
+    window.applySavedTheme(snapshot.ui_theme);
+  }
 }
 
 function getActiveQueueItems() {
@@ -1536,6 +1539,48 @@ setInterval(() => {
 }, 2500);
 
 let updatePromptShown = false;
+let latestUpdateInfo = null;
+let updateDownloading = false;
+
+async function triggerAppUpdate(res) {
+  if (!res || updateDownloading) return;
+  updateDownloading = true;
+  const svBtn = document.getElementById("btn-sidebar-version");
+  const svTxt = document.getElementById("sidebar-version-text");
+  if (svTxt) svTxt.textContent = "Скачивание…";
+  if (svBtn) svBtn.disabled = true;
+
+  try {
+    await invoke("download_and_apply_update", { version: res.latest_version });
+    if (svTxt) svTxt.textContent = "Перезапуск…";
+  } catch (err) {
+    // Fallback to opening GitHub release page if self-update cannot run
+    if (svTxt) svTxt.textContent = "Открываю GitHub…";
+    invoke("open_external_url", { url: res.release_url });
+    setTimeout(() => {
+      if (svTxt) svTxt.textContent = `Обновить до v${res.latest_version}`;
+      if (svBtn) svBtn.disabled = false;
+      updateDownloading = false;
+    }, 1800);
+  }
+}
+
+function setSidebarUpdateState(res) {
+  const svBtn = document.getElementById("btn-sidebar-version");
+  const svTxt = document.getElementById("sidebar-version-text");
+  if (!svBtn || !svTxt) return;
+  if (res?.has_update) {
+    latestUpdateInfo = res;
+    svBtn.classList.add("has-update");
+    svBtn.title = `Нажмите, чтобы автоматически обновиться до v${res.latest_version}`;
+    svTxt.textContent = `Обновить до v${res.latest_version}`;
+  } else {
+    latestUpdateInfo = null;
+    svBtn.classList.remove("has-update");
+    svBtn.title = "Проверить обновления на GitHub";
+    svTxt.textContent = `v${res?.current_version || "2.0.0"}`;
+  }
+}
 
 async function checkGithubUpdate(manual = false) {
   const msgEl = document.getElementById("update-status-msg");
@@ -1546,14 +1591,14 @@ async function checkGithubUpdate(manual = false) {
   }
   try {
     const res = await invoke("check_github_update");
+    if (manual || !latestUpdateInfo?.has_update || res?.has_update) {
+      setSidebarUpdateState(res);
+    }
     if (res?.has_update) {
       if (msgEl) msgEl.textContent = `Доступна v${res.latest_version} (текущая v${res.current_version})`;
-      if (!updatePromptShown || manual) {
-        updatePromptShown = true;
-        showUpdateToast(res);
-      }
+      updatePromptShown = true;
     } else if (manual && msgEl) {
-      msgEl.textContent = `Актуальная версия v${res?.current_version || "1.0.0"}`;
+      msgEl.textContent = `Актуальная версия v${res?.current_version || "2.0.0"}`;
     }
   } catch {
     if (manual && msgEl) msgEl.textContent = "Не удалось проверить обновления";
@@ -1565,31 +1610,16 @@ async function checkGithubUpdate(manual = false) {
   }
 }
 
-function showUpdateToast(res) {
-  const stack = document.getElementById("claim-toast-stack");
-  if (!stack) return;
-  const existing = stack.querySelector(".update-toast");
-  if (existing) existing.remove();
-  const el = document.createElement("div");
-  el.className = "claim-toast update-toast";
-  el.innerHTML = `
-    <div class="claim-toast-body">
-      <span class="claim-toast-dot"></span>
-      <span class="update-toast-label">Доступна <strong>v${esc(res.latest_version)}</strong></span>
-    </div>
-    <div class="update-toast-actions">
-      <button class="update-dl-btn" type="button" id="btn-dl-update">Обновить</button>
-      <button class="update-close-btn" type="button" id="btn-close-update" title="Скрыть">×</button>
-    </div>
-  `;
-  stack.prepend(el);
-  el.querySelector("#btn-dl-update")?.addEventListener("click", () => {
-    invoke("open_external_url", { url: res.release_url });
-  });
-  el.querySelector("#btn-close-update")?.addEventListener("click", () => el.remove());
-}
-
 document.getElementById("btn-check-update")?.addEventListener("click", () => checkGithubUpdate(true));
-document.getElementById("btn-sidebar-version")?.addEventListener("click", () => checkGithubUpdate(true));
+document.getElementById("btn-sidebar-version")?.addEventListener("click", () => {
+  if (latestUpdateInfo?.has_update) {
+    triggerAppUpdate(latestUpdateInfo);
+  } else {
+    checkGithubUpdate(true);
+  }
+});
+document.getElementById("btn-open-github")?.addEventListener("click", () => {
+  invoke("open_external_url", { url: "https://github.com/WhyZonda/Badges-Tracker" });
+});
 
 bootAuthOrApp();
