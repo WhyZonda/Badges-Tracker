@@ -1,8 +1,6 @@
 # **Badges Tracker**
 
-<img width="1920" height="1080" alt="Badges Tracker preview" src="https://github.com/user-attachments/assets/24c64fb5-3d0a-46f4-bc9b-cd7b09c46466" />
-
-
+<img width="1920" height="1016" alt="Badges Tracker preview" src="https://github.com/user-attachments/assets/32467b26-af28-4a51-9e80-6fd9d04ea5cf" />
 
 > **Собирайте бесплатные значки и Twitch Drops, вообще не заходя на Twitch.**  
 > **Программа работает полностью в фоне, не требует открытого браузера и не нагружает систему.**
