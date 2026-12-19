@@ -1075,18 +1075,61 @@ pub fn svc_open_url(url: &str) {
     };
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // explorer.exe reliably dispatches HTTPS URLs to the default browser (Chrome/Edge) on the first try
-        let res = std::process::Command::new("explorer.exe")
-            .arg(&safe_url)
-            .creation_flags(0x08000000)
-            .spawn();
-        if res.is_err() {
-            let _ = std::process::Command::new("rundll32")
-                .args(["url.dll,FileProtocolHandler", &safe_url])
-                .creation_flags(0x08000000)
-                .spawn();
-        }
+        std::thread::spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::process::CommandExt;
+
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+                fn CoUninitialize();
+            }
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut core::ffi::c_void,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+            const SW_SHOWNORMAL: i32 = 1;
+
+            let hr = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            let op: Vec<u16> = std::ffi::OsStr::new("open")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let target: Vec<u16> = std::ffi::OsStr::new(&safe_url)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let ret = unsafe {
+                ShellExecuteW(
+                    core::ptr::null_mut(),
+                    op.as_ptr(),
+                    target.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if hr >= 0 {
+                unsafe { CoUninitialize(); }
+            }
+            if ret <= 32 {
+                let _ = std::process::Command::new("rundll32")
+                    .args(["url.dll,FileProtocolHandler", &safe_url])
+                    .creation_flags(0x08000000)
+                    .spawn();
+            }
+        });
     }
 }
 
