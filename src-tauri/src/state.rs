@@ -24,6 +24,7 @@ pub struct TargetBadge {
     pub title: String,
     pub kind: String,
     pub keywords: Vec<String>,
+    pub required_minutes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

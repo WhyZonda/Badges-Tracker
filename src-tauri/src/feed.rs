@@ -17,6 +17,8 @@ static RE_BADGE_CNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\d+\s*з�
 pub struct BadgeIcon {
     pub name: String,
     pub image_url: String,
+    #[serde(default)]
+    pub owned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +35,40 @@ pub struct BadgePost {
     pub badge_icons: Vec<BadgeIcon>,
     pub accent_color: String,
     pub owned: bool,
+    #[serde(default)]
+    pub required_minutes: u32,
+}
+
+const POKEMON_EVO_ORDER: &[&str] = &[
+    "piplup", "prinplup", "empoleon",
+    "bulbasaur", "ivysaur", "venusaur",
+    "charmander", "charmeleon", "charizard",
+    "squirtle", "wartortle", "blastoise",
+    "gastly", "haunter", "gengar",
+    "pikachu",
+    "munchlax", "snorlax",
+    "psyduck", "golduck",
+    "slowpoke", "slowbro",
+];
+
+fn sort_pokemon_icons(icons: &mut [BadgeIcon]) {
+    icons.sort_by_key(|ic| {
+        let low = ic.name.trim().to_lowercase();
+        POKEMON_EVO_ORDER
+            .iter()
+            .position(|&p| low == p || low.contains(p))
+            .unwrap_or(999)
+    });
+}
+
+pub fn is_icon_owned(name: &str, owned_tokens: &HashSet<String>) -> bool {
+    let low = name.trim().to_lowercase();
+    if low.chars().count() < 3 || owned_tokens.is_empty() {
+        return false;
+    }
+    owned_tokens
+        .iter()
+        .any(|tok| tok == &low || (low.chars().count() >= 5 && (tok.contains(&low) || low.contains(tok))))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -242,7 +278,7 @@ async fn fetch_from_sunkwi_fallback(http: &reqwest::Client) -> Result<Vec<BadgeP
             || game_low.contains("pokemon")
             || matches!(slug.as_str(), "piplup" | "prinplup" | "empoleon");
         if is_pokemon {
-            poke_icons.push(BadgeIcon { name: title.clone(), image_url: img });
+            poke_icons.push(BadgeIcon { name: title.clone(), image_url: img, owned: false });
             poke_kws.push(title.to_lowercase());
             if poke_until.is_empty() { poke_until = until; }
             continue;
@@ -266,12 +302,14 @@ async fn fetch_from_sunkwi_fallback(http: &reqwest::Client) -> Result<Vec<BadgeP
             until,
             keywords: kws,
             image_urls: vec![img.clone()],
-            badge_icons: vec![BadgeIcon { name: title, image_url: img }],
+            badge_icons: vec![BadgeIcon { name: title, image_url: img, owned: false }],
             accent_color: "#6366f1".into(),
             owned: false,
+            required_minutes: mins as u32,
         });
     }
     if !poke_icons.is_empty() {
+        sort_pokemon_icons(&mut poke_icons);
         let mut seen = HashSet::new();
         poke_kws.retain(|k| k.chars().count() >= 3 && seen.insert(k.clone()));
         posts.push(BadgePost {
@@ -287,6 +325,7 @@ async fn fetch_from_sunkwi_fallback(http: &reqwest::Client) -> Result<Vec<BadgeP
             badge_icons: poke_icons,
             accent_color: "#38bdf8".into(),
             owned: false,
+            required_minutes: 20,
         });
     }
     if posts.is_empty() {
@@ -380,20 +419,27 @@ async fn fetch_from_badges_news(http: &reqwest::Client) -> Result<Vec<BadgePost>
                 | "munchlax" | "psyduck" | "slowpoke" | "golduck" | "slowbro" | "snorlax"
             );
         if is_pokemon {
-            poke_icons.push(BadgeIcon { name: title.clone(), image_url: img });
+            poke_icons.push(BadgeIcon { name: title.clone(), image_url: img, owned: false });
             poke_kws.push(title_low);
             if poke_until.is_empty() { poke_until = until; }
             continue;
         }
 
         if slug.contains("recap") || title_low.contains("recap") {
-            recap_icons.push(BadgeIcon { name: title.clone(), image_url: img });
+            recap_icons.push(BadgeIcon { name: title.clone(), image_url: img, owned: false });
             if recap_until.is_empty() { recap_until = until; }
             continue;
         }
 
-        let obj = b["objectives"].as_str().unwrap_or("");
-        let mins = parse_objective_minutes(obj);
+        let obj_text = if let Some(s) = b["objectives"].as_str() {
+            s.to_string()
+        } else if let Some(arr) = b["objectives"].as_array() {
+            arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
+        } else {
+            String::new()
+        };
+        let desc_text = b["description"].as_str().unwrap_or("");
+        let mins = parse_objective_minutes(&obj_text).or_else(|| parse_objective_minutes(desc_text));
         let how_to = match (game.is_empty(), mins) {
             (false, Some(m)) => format!("Смотреть {} · {} мин", game, m),
             (true, Some(m)) => format!("Смотреть трансляцию · {} мин", m),
@@ -418,9 +464,10 @@ async fn fetch_from_badges_news(http: &reqwest::Client) -> Result<Vec<BadgePost>
             until,
             keywords: kws,
             image_urls: vec![img.clone()],
-            badge_icons: vec![BadgeIcon { name: title, image_url: img }],
+            badge_icons: vec![BadgeIcon { name: title, image_url: img, owned: false }],
             accent_color: "#6366f1".into(),
             owned: false,
+            required_minutes: mins.unwrap_or(0),
         });
     }
 
@@ -438,10 +485,12 @@ async fn fetch_from_badges_news(http: &reqwest::Client) -> Result<Vec<BadgePost>
             badge_icons: recap_icons,
             accent_color: "#a855f7".into(),
             owned: false,
+            required_minutes: 0,
         });
     }
 
     if !poke_icons.is_empty() {
+        sort_pokemon_icons(&mut poke_icons);
         let mut seen = HashSet::new();
         poke_kws.retain(|k| k.chars().count() >= 3 && seen.insert(k.clone()));
         posts.push(BadgePost {
@@ -457,6 +506,7 @@ async fn fetch_from_badges_news(http: &reqwest::Client) -> Result<Vec<BadgePost>
             badge_icons: poke_icons,
             accent_color: "#38bdf8".into(),
             owned: false,
+            required_minutes: 20,
         });
     }
 
@@ -593,6 +643,7 @@ async fn fetch_from_dropsalerts(http: &reqwest::Client) -> Result<Vec<BadgePost>
             poke_icons.push(BadgeIcon {
                 name: it.title.clone(),
                 image_url: it.image_url.clone(),
+                owned: false,
             });
             poke_kws.push(it.title.to_lowercase());
             if poke_until.is_empty() {
@@ -629,13 +680,16 @@ async fn fetch_from_dropsalerts(http: &reqwest::Client) -> Result<Vec<BadgePost>
             badge_icons: vec![BadgeIcon {
                 name: it.title,
                 image_url: it.image_url,
+                owned: false,
             }],
             accent_color: "#6366f1".into(),
             owned: false,
+            required_minutes: det.required_minutes,
         });
     }
 
     if !poke_icons.is_empty() {
+        sort_pokemon_icons(&mut poke_icons);
         let mut kw_seen = HashSet::new();
         poke_kws.retain(|k| k.chars().count() >= 3 && kw_seen.insert(k.clone()));
         posts.push(BadgePost {
@@ -651,6 +705,7 @@ async fn fetch_from_dropsalerts(http: &reqwest::Client) -> Result<Vec<BadgePost>
             badge_icons: poke_icons,
             accent_color: "#38bdf8".into(),
             owned: false,
+            required_minutes: 20,
         });
     }
 

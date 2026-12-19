@@ -354,14 +354,30 @@ pub async fn svc_get_badges_feed(ctx: &AppCtx, force: bool) -> Result<Vec<BadgeP
     }
 
     for p in &mut posts {
+        for ic in &mut p.badge_icons {
+            ic.owned = crate::feed::is_icon_owned(&ic.name, &owned_set);
+        }
         p.owned = is_post_owned(p, &owned_set);
     }
 
+    let req_map: std::collections::HashMap<i64, u32> = posts
+        .iter()
+        .filter(|p| p.required_minutes > 0)
+        .map(|p| (p.post_id, p.required_minutes))
+        .collect();
     let owned_ids: HashSet<i64> = posts.iter().filter(|p| p.owned).map(|p| p.post_id).collect();
     {
         let mut s = ctx.store.write().await;
         let mut dirty = false;
         if let Some(a) = s.active_account_mut() {
+            for t in &mut a.settings.target_badges {
+                if let Some(&rm) = req_map.get(&t.post_id) {
+                    if t.required_minutes != rm {
+                        t.required_minutes = rm;
+                        dirty = true;
+                    }
+                }
+            }
             if !owned_ids.is_empty() {
                 let before = a.settings.target_badges.len();
                 a.settings.target_badges.retain(|t| !owned_ids.contains(&t.post_id));

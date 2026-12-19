@@ -959,7 +959,13 @@ function renderBadgesGrid() {
       card?.classList.toggle("targeted", !wasSelected);
       try {
         await invoke("toggle_target_badge", {
-          badge: { post_id: post.post_id, title: post.title, kind: post.kind, keywords: post.keywords },
+          badge: {
+            post_id: post.post_id,
+            title: post.title,
+            kind: post.kind,
+            keywords: post.keywords,
+            required_minutes: post.required_minutes || 0,
+          },
         });
         await refreshSnapshot();
         updateBadgesSelectionInPlace();
@@ -1033,38 +1039,89 @@ function openBadgePreviewModal(post) {
   const kindLabel = post.kind === "pokemon" ? "ЭВОЛЮЦИЯ ПОКЕМОНА" : "БЕСПЛАТНЫЙ ЗНАЧОК";
   const chatUser = snapshot?.active_account?.login || "viewer";
   const nowStr = new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-  let curIdx = 0;
+  const ownedCount = icons.filter((ic) => ic.owned).length;
+  const firstUnownedIdx = icons.findIndex((ic) => !ic.owned);
+  let curIdx = firstUnownedIdx !== -1 ? firstUnownedIdx : Math.max(0, icons.length - 1);
 
-  const iconsHtml = icons
-    .map(
-      (ic, idx) => `
-      <div class="native-icon-box ${idx === 0 ? "active" : ""}" data-chat-idx="${idx}" title="${esc(ic.name)}">
+  const renderIconBox = (ic, idx) => `
+      <div class="native-icon-box ${idx === curIdx ? "active" : ""} ${ic.owned ? "is-owned" : ""}" data-chat-idx="${idx}" title="${esc(ic.name)}${ic.owned ? " (получен)" : ""}">
         <img src="${esc(ic.image_url)}" alt="${esc(ic.name)}" />
-      </div>`
-    )
-    .join("");
+        ${ic.owned ? `<span class="native-owned-check" aria-hidden="true">✓</span>` : ""}
+      </div>`;
 
+  let trayHtml = "";
+  if (post.kind === "pokemon") {
+    const chains = [
+      ["piplup", "prinplup", "empoleon"],
+      ["bulbasaur", "ivysaur", "venusaur"],
+      ["charmander", "charmeleon", "charizard"],
+      ["squirtle", "wartortle", "blastoise"],
+      ["gastly", "haunter", "gengar"],
+      ["pikachu"],
+      ["munchlax", "snorlax"],
+      ["psyduck", "golduck"],
+      ["slowpoke", "slowbro"],
+    ];
+    const used = new Set();
+    const rows = [];
+    chains.forEach((chain) => {
+      const members = chain
+        .map((name) => {
+          const idx = icons.findIndex((ic, i) => !used.has(i) && ic.name.toLowerCase().includes(name));
+          if (idx === -1) return null;
+          used.add(idx);
+          return { ic: icons[idx], idx };
+        })
+        .filter(Boolean);
+      if (members.length) {
+        rows.push(
+          `<div class="poke-evo-row">${members
+            .map((m) => renderIconBox(m.ic, m.idx))
+            .join(`<span class="poke-evo-arrow">→</span>`)}</div>`
+        );
+      }
+    });
+    const rest = icons
+      .map((ic, idx) => (used.has(idx) ? null : { ic, idx }))
+      .filter(Boolean);
+    if (rest.length) {
+      rows.push(`<div class="poke-evo-row">${rest.map((m) => renderIconBox(m.ic, m.idx)).join("")}</div>`);
+    }
+    trayHtml = `<div class="native-icon-tray compact poke-evo-chains">${rows.join("")}</div>`;
+  } else {
+    trayHtml = `<div class="native-icon-tray ${icons.length > 6 ? "compact" : ""}">${icons
+      .map((ic, idx) => renderIconBox(ic, idx))
+      .join("")}</div>`;
+  }
+
+  const stageSummary =
+    post.kind === "pokemon" && icons.length > 1
+      ? `<div class="native-owned-summary">Получено: <strong>${ownedCount}/${icons.length}</strong>${
+          firstUnownedIdx !== -1 ? ` · Следующий: <strong>${esc(icons[firstUnownedIdx].name)}</strong>` : " · Все получены"
+        }</div>`
+      : "";
   const subNames =
     icons.length > 1
-      ? `<div id="modal-stage-name" class="native-stage-name">${esc(icons[0].name)} (${1}/${icons.length})</div>`
+      ? `<div id="modal-stage-name" class="native-stage-name">${esc(icons[curIdx].name)}${icons[curIdx].owned ? " · получен" : ""} (${curIdx + 1}/${icons.length})</div>`
       : "";
 
   body.innerHTML = `
     <div class="native-badge-stage" style="background: radial-gradient(circle at 20% 15%, ${esc(accent)}, #111318 85%), linear-gradient(135deg, ${esc(accent)}, #18181b);">
       <div class="native-badge-glass">
-        <div class="native-icon-tray ${icons.length > 6 ? "compact" : ""}">${iconsHtml}</div>
+        ${trayHtml}
         <span class="native-kind-pill">${kindLabel}</span>
         <div class="native-title">${esc(post.title)}</div>
+        ${stageSummary}
         ${subNames}
         <div class="native-howto">${esc(post.how_to || "Бесплатный значок Twitch")}</div>
         <div class="native-until-pill">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           <span>${esc(post.until || "Активно сейчас")}</span>
         </div>
-        <div class="native-chat-label">${icons.length > 1 ? "Предпросмотр улучшений в чате Twitch" : "Предпросмотр в чате Twitch"}</div>
+        <div class="native-chat-label">${icons.length > 1 ? "Предпросмотр улучшений в чате Twitch (нажми на иконку)" : "Предпросмотр в чате Twitch"}</div>
         <div class="native-chat-preview">
           <span class="native-chat-time">${nowStr}</span>
-          ${icons[0]?.image_url ? `<img id="modal-chat-badge-img" src="${esc(icons[0].image_url)}" alt="" />` : ""}
+          ${icons[curIdx]?.image_url ? `<img id="modal-chat-badge-img" src="${esc(icons[curIdx].image_url)}" alt="" />` : ""}
           <span class="native-chat-user" style="color:${esc(accent)}">${esc(chatUser)}:</span>
           <span>Какой красивый значок</span>
         </div>
@@ -1076,14 +1133,16 @@ function openBadgePreviewModal(post) {
     const ic = icons[idx];
     if (!ic) return;
     curIdx = idx;
-    body.querySelectorAll(".native-icon-box").forEach((b, bi) => b.classList.toggle("active", bi === idx));
+    body.querySelectorAll(".native-icon-box").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.chatIdx) === idx);
+    });
     const chatImg = document.getElementById("modal-chat-badge-img");
     if (chatImg && ic.image_url) {
       chatImg.src = ic.image_url;
     }
     const stageLbl = document.getElementById("modal-stage-name");
     if (stageLbl) {
-      stageLbl.textContent = `${ic.name} (${idx + 1}/${icons.length})`;
+      stageLbl.textContent = `${ic.name}${ic.owned ? " · получен" : ""} (${idx + 1}/${icons.length})`;
     }
   }
 
@@ -1093,16 +1152,7 @@ function openBadgePreviewModal(post) {
     });
   });
 
-  if (icons.length > 1) {
-    modalCycleTimer = setInterval(() => {
-      if (modal.classList.contains("hidden")) {
-        stopModalCycle();
-        return;
-      }
-      setStage((curIdx + 1) % icons.length);
-    }, 1600);
-  }
-
+  // Manual click only — no auto-cycling of upgradeable badge stages
   modal.classList.remove("hidden");
 }
 
