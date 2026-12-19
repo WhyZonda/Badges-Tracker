@@ -1,24 +1,22 @@
-pub mod auth;
+pub mod dpapi;
 pub mod feed;
 pub mod miner;
 pub mod state;
 pub mod twitch;
 
-use auth::{AuthManager, PublicUser};
 use feed::{fetch_free_badge_posts, is_post_owned, BadgePost};
 use miner::MinerController;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use state::{
-    resolve_data_dir, AccountSettings, AccountStats, AppStore, MinerRuntime, SharedStore,
-    TargetBadge, TwitchAccount,
+    AccountSettings, AccountStats, AppStore, MinerRuntime, SharedStore, TargetBadge, TwitchAccount,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use twitch::{group_drops_by_game, ChatBadgeInfo, DeviceAuthStart, GameDropsGroup, TwitchClient};
 
 pub type BadgesCache = Arc<RwLock<Option<(std::time::Instant, Vec<BadgePost>)>>>;
@@ -26,7 +24,6 @@ pub type DropsCache = Arc<RwLock<Option<(std::time::Instant, String, Vec<GameDro
 
 pub struct AppCtx {
     pub store: SharedStore,
-    pub auth: Arc<Mutex<AuthManager>>,
     pub miner: MinerController,
     pub http: reqwest::Client,
     pub badges_cache: BadgesCache,
@@ -118,7 +115,6 @@ pub struct TwitchAccountSummary {
 
 #[derive(Serialize)]
 pub struct AppSnapshot {
-    pub user: Option<PublicUser>,
     pub active_account: Option<TwitchAccountPublic>,
     pub accounts: Vec<TwitchAccountSummary>,
     pub runtime: MinerRuntime,
@@ -143,7 +139,7 @@ pub struct TwitchAccountPublic {
     pub owned_badges_count: usize,
 }
 
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = "2.0.1";
 // Set your GitHub repository slug here before publishing (e.g. "username/BadgesTracker"):
 pub const GITHUB_REPO: &str = "WhyZonda/Badges-Tracker";
 
@@ -214,6 +210,25 @@ fn current_ram_mb() -> u64 { 0 }
 
 pub async fn svc_logout_twitch(ctx: &AppCtx) -> Result<(), String> {
     ctx.miner.stop().await;
+    let tokens_to_revoke = {
+        let s = ctx.store.read().await;
+        s.active_account().map(|a| {
+            (
+                a.access_token.clone(),
+                a.refresh_token.clone(),
+                if a.device_id.is_empty() { s.data.device_id.clone() } else { a.device_id.clone() },
+            )
+        })
+    };
+    if let Some((access_opt, refresh_opt, dev)) = tokens_to_revoke {
+        let client = TwitchClient::new(ctx.http.clone(), None, dev);
+        if let Some(tok) = access_opt {
+            client.revoke_token(&tok).await;
+        }
+        if let Some(rtok) = refresh_opt {
+            client.revoke_token(&rtok).await;
+        }
+    }
     {
         let mut s = ctx.store.write().await;
         if let Some(uid) = s.data.active_account_id.take() {
@@ -227,7 +242,6 @@ pub async fn svc_logout_twitch(ctx: &AppCtx) -> Result<(), String> {
 }
 
 pub async fn svc_get_snapshot(ctx: &AppCtx) -> Result<AppSnapshot, String> {
-    let user = ctx.auth.lock().await.current_user();
     let missing_avatar = {
         let s = ctx.store.read().await;
         s.active_account().and_then(|a| {
@@ -274,7 +288,6 @@ pub async fn svc_get_snapshot(ctx: &AppCtx) -> Result<AppSnapshot, String> {
         .collect();
 
     Ok(AppSnapshot {
-        user,
         active_account,
         accounts,
         runtime: s.runtime.clone(),
@@ -804,20 +817,7 @@ fn apply_windows_autostart(enabled: bool) {
         const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         const VALUE_NAME: &str = "Badges Tracker";
         if enabled {
-            // Prefer Badges Tracker.exe next to workspace/app, else current_exe()
-            let exe_path = std::env::current_exe()
-                .ok()
-                .map(|p| {
-                    let s = p.to_string_lossy().to_string();
-                    if s.to_lowercase().contains("web_dev") {
-                        let root_exe = std::path::PathBuf::from(r"d:\Badges Tracker\Badges Tracker.exe");
-                        if root_exe.exists() {
-                            return root_exe;
-                        }
-                    }
-                    p
-                })
-                .unwrap_or_default();
+            let exe_path = std::env::current_exe().unwrap_or_default();
             if !exe_path.as_os_str().is_empty() {
                 use std::os::windows::process::CommandExt;
                 let cmd_val = format!("\"{}\"", exe_path.display());
@@ -1054,142 +1054,39 @@ pub async fn svc_check_github_update(ctx: &AppCtx) -> UpdateCheckRes {
     }
 }
 
+pub fn is_safe_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if parsed.host_str().is_none() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
 pub fn svc_open_url(url: &str) {
+    let Some(safe_url) = is_safe_http_url(url) else {
+        return;
+    };
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         // explorer.exe reliably dispatches HTTPS URLs to the default browser (Chrome/Edge) on the first try
         let res = std::process::Command::new("explorer.exe")
-            .arg(url)
+            .arg(&safe_url)
             .creation_flags(0x08000000)
             .spawn();
         if res.is_err() {
             let _ = std::process::Command::new("rundll32")
-                .args(["url.dll,FileProtocolHandler", url])
+                .args(["url.dll,FileProtocolHandler", &safe_url])
                 .creation_flags(0x08000000)
                 .spawn();
         }
-    }
-}
-
-pub async fn dispatch_http_api(ctx: &AppCtx, cmd: &str, args: Value) -> Result<Value, String> {
-    match cmd {
-        "logout_twitch" => { svc_logout_twitch(ctx).await?; Ok(json!(null)) }
-        "get_snapshot" => Ok(serde_json::to_value(svc_get_snapshot(ctx).await?).map_err(|e| e.to_string())?),
-        "start_miner" => { svc_start_miner(ctx).await?; Ok(json!(null)) }
-        "stop_miner" => { ctx.miner.stop().await; Ok(json!(null)) }
-        "remove_queue_item" => {
-            let kind = args["kind"].as_str().unwrap_or("");
-            let id = args["id"].as_str().unwrap_or("");
-            svc_remove_queue_item(ctx, kind, id).await?;
-            Ok(json!(null))
-        }
-        "mark_notifications_read" => {
-            let mut s = ctx.store.write().await;
-            s.runtime.unread_notifications = 0;
-            Ok(json!(null))
-        }
-        "dismiss_claim_toast" => {
-            let text = args["text"].as_str().unwrap_or("");
-            let mut s = ctx.store.write().await;
-            if text.is_empty() {
-                s.runtime.claimed_toasts.clear();
-            } else {
-                s.runtime.claimed_toasts.retain(|t| t != text);
-            }
-            Ok(json!(null))
-        }
-        "skip_current_drop" => { svc_skip_current_drop(ctx).await?; Ok(json!(null)) }
-        "hide_to_tray" => Ok(json!(null)),
-        "get_badges_feed" => {
-            let force = args["force"].as_bool().unwrap_or(false);
-            Ok(serde_json::to_value(svc_get_badges_feed(ctx, force).await?).map_err(|e| e.to_string())?)
-        }
-        "toggle_target_badge" => {
-            let badge: TargetBadge = serde_json::from_value(args["badge"].clone()).map_err(|e| e.to_string())?;
-            svc_toggle_target_badge(ctx, badge).await?;
-            Ok(json!(null))
-        }
-        "clear_target_badges" => { svc_clear_target_badges(ctx).await?; Ok(json!(null)) }
-        "get_drops_grouped" => {
-            let flt = args["filter"].as_str().unwrap_or("games");
-            let force = args["force"].as_bool().unwrap_or(false);
-            Ok(serde_json::to_value(svc_get_drops_grouped(ctx, flt, force).await?).map_err(|e| e.to_string())?)
-        }
-        "start_game_drop" => {
-            let gname = args["game_name"].as_str().unwrap_or("");
-            svc_start_game_drop(ctx, gname).await?;
-            Ok(json!(null))
-        }
-        "get_chat_badges" => Ok(serde_json::to_value(svc_get_chat_badges(ctx).await?).map_err(|e| e.to_string())?),
-        "equip_chat_badge" => {
-            svc_equip_chat_badge(
-                ctx,
-                args["setId"].as_str().or_else(|| args["set_id"].as_str()).unwrap_or(""),
-                args["version"].as_str().unwrap_or("1"),
-                args["title"].as_str().unwrap_or(""),
-            ).await?;
-            Ok(json!(null))
-        }
-        "get_inventory" => svc_get_inventory(ctx).await,
-        "add_streamer" => {
-            svc_add_streamer(ctx, args["kind"].as_str().unwrap_or(""), args["input"].as_str().unwrap_or("")).await?;
-            Ok(json!(null))
-        }
-        "remove_streamer" => {
-            svc_remove_streamer(ctx, args["kind"].as_str().unwrap_or(""), args["login"].as_str().unwrap_or("")).await?;
-            Ok(json!(null))
-        }
-        "save_streamer" => {
-            svc_save_streamer(
-                ctx,
-                args["input"].as_str().unwrap_or(""),
-                args["farm_points"].as_bool().unwrap_or(true),
-                args["farm_streaks"].as_bool().unwrap_or(true),
-                args["farm_local_badges"].as_bool().unwrap_or(false),
-            ).await?;
-            Ok(json!(null))
-        }
-        "update_streamer" => {
-            svc_update_streamer(
-                ctx,
-                args["login"].as_str().unwrap_or(""),
-                args["farm_points"].as_bool().unwrap_or(true),
-                args["farm_streaks"].as_bool().unwrap_or(true),
-                args["farm_local_badges"].as_bool().unwrap_or(false),
-            ).await?;
-            Ok(json!(null))
-        }
-        "delete_streamer" => {
-            svc_delete_streamer(ctx, args["login"].as_str().unwrap_or("")).await?;
-            Ok(json!(null))
-        }
-        "update_settings" => {
-            let patch: SettingsPatch = serde_json::from_value(args["patch"].clone()).map_err(|e| e.to_string())?;
-            svc_update_settings(ctx, patch).await?;
-            Ok(json!(null))
-        }
-        "start_twitch_auth" => Ok(serde_json::to_value(svc_start_twitch_auth(ctx).await?).map_err(|e| e.to_string())?),
-        "poll_twitch_auth" => {
-            let dc = args["deviceCode"].as_str().or_else(|| args["device_code"].as_str()).unwrap_or("");
-            Ok(serde_json::to_value(svc_poll_twitch_auth(ctx, dc).await?).map_err(|e| e.to_string())?)
-        }
-        "switch_twitch_account" => {
-            let uid = args["userId"].as_str().or_else(|| args["user_id"].as_str()).unwrap_or("");
-            svc_switch_twitch_account(ctx, uid).await?;
-            Ok(json!(null))
-        }
-        "open_external_url" => {
-            svc_open_url(args["url"].as_str().unwrap_or(""));
-            Ok(json!(null))
-        }
-        "check_github_update" => Ok(serde_json::to_value(svc_check_github_update(ctx).await).map_err(|e| e.to_string())?),
-        "download_and_apply_update" => {
-            let ver = args["version"].as_str().unwrap_or("");
-            svc_download_and_apply_update(ctx, ver).await?;
-            Ok(json!(true))
-        }
-        _ => Err(format!("Unknown command: {}", cmd)),
     }
 }
 
@@ -1267,16 +1164,130 @@ async fn poll_twitch_auth(ctx: State<'_, AppCtx>, device_code: String) -> Result
 async fn switch_twitch_account(ctx: State<'_, AppCtx>, user_id: String) -> Result<(), String> { svc_switch_twitch_account(&ctx, &user_id).await }
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> { svc_open_url(&url); Ok(()) }
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_sha256_from_sums(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (raw_hash, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((h, r)) => (h, r.trim().trim_start_matches('*')),
+            None => (trimmed, ""),
+        };
+        let clean = raw_hash.trim_start_matches("sha256:").trim_start_matches("SHA256:");
+        if !is_valid_sha256_hex(clean) {
+            continue;
+        }
+        if rest.is_empty() {
+            return Some(clean.to_ascii_lowercase());
+        }
+        let n = rest.to_ascii_lowercase();
+        if n.contains("badges") && n.ends_with(".exe") {
+            return Some(clean.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_expected_update_sha256(
+    client: &reqwest::Client,
+    clean_ver: &str,
+    asset_name: &str,
+) -> Option<String> {
+    let sum_urls = [
+        format!("https://github.com/{}/releases/download/v{}/SHA256SUMS.txt", GITHUB_REPO, clean_ver),
+        format!("https://github.com/{}/releases/download/v{}/{}.sha256", GITHUB_REPO, clean_ver, asset_name),
+        format!("https://github.com/{}/releases/download/{}/SHA256SUMS.txt", GITHUB_REPO, clean_ver),
+    ];
+    for url in sum_urls {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("User-Agent", format!("BadgesTracker/{}", APP_VERSION))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    if let Some(h) = parse_sha256_from_sums(&txt) {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: GitHub Releases API digest field ("sha256:<hex>")
+    for tag in [format!("v{}", clean_ver), clean_ver.to_string()] {
+        let api_url = format!("https://api.github.com/repos/{}/releases/tags/{}", GITHUB_REPO, tag);
+        if let Ok(resp) = client
+            .get(&api_url)
+            .header("User-Agent", format!("BadgesTracker/{}", APP_VERSION))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<Value>().await {
+                    if let Some(assets) = json["assets"].as_array() {
+                        for a in assets {
+                            let name = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                            if name.contains("badges") && name.ends_with(".exe") {
+                                if let Some(d) = a["digest"].as_str() {
+                                    let h = d.trim_start_matches("sha256:").trim_start_matches("SHA256:");
+                                    if is_valid_sha256_hex(h) {
+                                        return Some(h.to_ascii_lowercase());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn escape_cmd_percent(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
 pub async fn svc_download_and_apply_update(_ctx: &AppCtx, version: &str) -> Result<(), String> {
     let clean_ver = version.trim().trim_start_matches(['v', 'V']);
-    if clean_ver.is_empty() {
-        return Err("Не указана версия обновления".into());
+    if clean_ver.is_empty()
+        || !clean_ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("Некорректный номер версии обновления".into());
     }
     let candidates = [
-        format!("https://github.com/{}/releases/download/v{}/Badges.Tracker.exe", GITHUB_REPO, clean_ver),
-        format!("https://github.com/{}/releases/download/v{}/Badges%20Tracker.exe", GITHUB_REPO, clean_ver),
-        format!("https://github.com/{}/releases/download/{}/Badges.Tracker.exe", GITHUB_REPO, clean_ver),
-        format!("https://github.com/{}/releases/download/{}/Badges%20Tracker.exe", GITHUB_REPO, clean_ver),
+        (
+            "Badges.Tracker.exe",
+            format!("https://github.com/{}/releases/download/v{}/Badges.Tracker.exe", GITHUB_REPO, clean_ver),
+        ),
+        (
+            "Badges.Tracker.exe",
+            format!("https://github.com/{}/releases/download/v{}/Badges%20Tracker.exe", GITHUB_REPO, clean_ver),
+        ),
+        (
+            "Badges.Tracker.exe",
+            format!("https://github.com/{}/releases/download/{}/Badges.Tracker.exe", GITHUB_REPO, clean_ver),
+        ),
+        (
+            "Badges.Tracker.exe",
+            format!("https://github.com/{}/releases/download/{}/Badges%20Tracker.exe", GITHUB_REPO, clean_ver),
+        ),
     ];
 
     let dl_http = reqwest::Client::builder()
@@ -1284,8 +1295,8 @@ pub async fn svc_download_and_apply_update(_ctx: &AppCtx, version: &str) -> Resu
         .build()
         .map_err(|e| e.to_string())?;
 
-    let mut exe_bytes: Option<Vec<u8>> = None;
-    for url in candidates {
+    let mut exe_data: Option<(&str, Vec<u8>)> = None;
+    for (asset_name, url) in candidates {
         if let Ok(resp) = dl_http
             .get(&url)
             .header("User-Agent", format!("BadgesTracker/{}", APP_VERSION))
@@ -1296,7 +1307,7 @@ pub async fn svc_download_and_apply_update(_ctx: &AppCtx, version: &str) -> Resu
                 if let Ok(bytes) = resp.bytes().await {
                     // Basic sanity check: valid Windows PE ("MZ") and > 1 MB
                     if bytes.len() > 1_000_000 && bytes.starts_with(b"MZ") {
-                        exe_bytes = Some(bytes.to_vec());
+                        exe_data = Some((asset_name, bytes.to_vec()));
                         break;
                     }
                 }
@@ -1304,39 +1315,48 @@ pub async fn svc_download_and_apply_update(_ctx: &AppCtx, version: &str) -> Resu
         }
     }
 
-    let Some(bytes) = exe_bytes else {
+    let Some((asset_name, bytes)) = exe_data else {
         return Err("Не удалось скачать файл обновления с GitHub".into());
     };
+
+    // Strict SHA-256 verification before writing or executing the downloaded binary
+    let expected_sha256 = fetch_expected_update_sha256(&dl_http, clean_ver, asset_name)
+        .await
+        .ok_or_else(|| "Не удалось проверить контрольную сумму SHA-256 обновления".to_string())?;
+    let actual_sha256 = sha256_hex(&bytes);
+    if actual_sha256 != expected_sha256 {
+        return Err("Контрольная сумма SHA-256 обновления не совпала — загрузка отклонена".into());
+    }
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if current_exe.to_string_lossy().to_lowercase().contains("web_dev") {
-            return Err("Автообновление доступно только в собранном Badges Tracker.exe".into());
-        }
+        let nonce = format!("{:016x}", rand::random::<u64>());
         let temp_dir = std::env::temp_dir();
         let same_dir_new = current_exe
             .parent()
-            .map(|p| p.join(".BadgesTracker_update.exe.tmp"));
+            .map(|p| p.join(format!(".BadgesTracker_update_{}.tmp", nonce)));
         let new_exe = match same_dir_new {
             Some(ref p) if std::fs::write(p, &bytes).is_ok() => p.clone(),
             _ => {
-                let fallback = temp_dir.join("BadgesTracker_update.exe");
+                let fallback = temp_dir.join(format!("BadgesTracker_update_{}.exe", nonce));
                 std::fs::write(&fallback, &bytes).map_err(|e| e.to_string())?;
                 fallback
             }
         };
-        let bat_path = temp_dir.join("BadgesTracker_apply_update.cmd");
+        let bat_path = temp_dir.join(format!("BadgesTracker_apply_update_{}.cmd", nonce));
+        let new_esc = escape_cmd_percent(&new_exe.to_string_lossy());
+        let cur_esc = escape_cmd_percent(&current_exe.to_string_lossy());
 
         let bat = format!(
             "@echo off\r\nchcp 65001 > nul\r\nset /a tries=0\r\n:retry\r\nset /a tries+=1\r\nping 127.0.0.1 -n 2 > nul\r\nmove /Y \"{}\" \"{}\" > nul 2>&1\r\nif not errorlevel 1 goto launch\r\ncopy /Y \"{}\" \"{}\" > nul 2>&1\r\nif not errorlevel 1 goto cleanup\r\nif %tries% LSS 10 goto retry\r\ngoto launch\r\n:cleanup\r\ndel /F /Q \"{}\" > nul 2>&1\r\n:launch\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
-            new_exe.display(),
-            current_exe.display(),
-            new_exe.display(),
-            current_exe.display(),
-            new_exe.display(),
-            current_exe.display(),
+            new_esc,
+            cur_esc,
+            new_esc,
+            cur_esc,
+            new_esc,
+            cur_esc,
         );
         std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
         std::process::Command::new("cmd")
@@ -1371,8 +1391,6 @@ fn show_main_window(app: &AppHandle) {
 
 pub fn run() {
     let store: SharedStore = Arc::new(RwLock::new(AppStore::load()));
-    let data_dir = resolve_data_dir();
-    let auth = Arc::new(Mutex::new(AuthManager::load(&data_dir)));
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -1428,11 +1446,9 @@ pub fn run() {
             let handle_boot = handle.clone();
             let badges_cache_boot = badges_cache.clone();
             let drops_cache_boot = drops_cache.clone();
-            let auth_boot = auth.clone();
             tauri::async_runtime::spawn(async move {
                 let ctx_boot = Arc::new(AppCtx {
                     store: store_boot.clone(),
-                    auth: auth_boot,
                     miner: miner_boot.clone(),
                     http: http_boot.clone(),
                     badges_cache: badges_cache_boot.clone(),
@@ -1478,7 +1494,7 @@ pub fn run() {
                 }
             });
 
-            app.manage(AppCtx { store, auth, miner, http, badges_cache, drops_cache });
+            app.manage(AppCtx { store, miner, http, badges_cache, drops_cache });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1527,4 +1543,33 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error running Badges Tracker");
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_blocks_non_http() {
+        assert!(is_safe_http_url("https://github.com/WhyZonda/Badges-Tracker").is_some());
+        assert!(is_safe_http_url("http://example.com").is_some());
+        assert!(is_safe_http_url("file:///C:/Windows/System32/cmd.exe").is_none());
+        assert!(is_safe_http_url("javascript:alert(1)").is_none());
+        assert!(is_safe_http_url("C:\\Windows\\notepad.exe").is_none());
+        assert!(is_safe_http_url("https://example.com/\r\nfoo").is_none());
+    }
+
+    #[test]
+    fn sha256_sums_parser() {
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!("# comment\n{}  Badges Tracker.exe\n", h);
+        assert_eq!(parse_sha256_from_sums(&sums).as_deref(), Some(h));
+        assert_eq!(parse_sha256_from_sums(h).as_deref(), Some(h));
+        assert!(parse_sha256_from_sums("not-a-hash  Badges.Tracker.exe").is_none());
+    }
+
+    #[test]
+    fn cmd_percent_escaped() {
+        assert_eq!(escape_cmd_percent(r"C:\Users\%USERNAME%\App"), r"C:\Users\%%USERNAME%%\App");
+    }
 }

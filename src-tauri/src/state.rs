@@ -152,7 +152,9 @@ pub struct TwitchAccount {
     pub display_name: String,
     #[serde(default)]
     pub profile_image_url: String,
+    #[serde(default, with = "crate::dpapi::opt_string")]
     pub access_token: Option<String>,
+    #[serde(default, with = "crate::dpapi::opt_string")]
     pub refresh_token: Option<String>,
     pub device_id: String,
     pub settings: AccountSettings,

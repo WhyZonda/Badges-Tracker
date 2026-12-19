@@ -18,6 +18,7 @@ pub const TWITCH_GQL_URL: &str = "https://gql.twitch.tv/gql";
 pub const TWITCH_OAUTH_DEVICE_URL: &str = "https://id.twitch.tv/oauth2/device";
 pub const TWITCH_OAUTH_TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 pub const TWITCH_OAUTH_VALIDATE_URL: &str = "https://id.twitch.tv/oauth2/validate";
+pub const TWITCH_OAUTH_REVOKE_URL: &str = "https://id.twitch.tv/oauth2/revoke";
 
 fn gql_hash(key: &str) -> (&'static str, &'static str) {
     match key {
@@ -248,6 +249,19 @@ impl TwitchClient {
             return Err(TwitchErr::Auth(format!("Token refresh failed ({}): {}", status, data)));
         }
         Ok(data)
+    }
+
+    pub async fn revoke_token(&self, token: &str) {
+        if token.trim().is_empty() {
+            return;
+        }
+        let _ = self
+            .http
+            .post(TWITCH_OAUTH_REVOKE_URL)
+            .timeout(Duration::from_secs(5))
+            .form(&[("client_id", TWITCH_CLIENT_ID), ("token", token)])
+            .send()
+            .await;
     }
 
     async fn gql_post(&self, payload: Value) -> Result<Value, TwitchErr> {
