@@ -1034,11 +1034,17 @@ pub fn svc_open_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        // Open URL directly via Windows URL handler with CREATE_NO_WINDOW (zero console flash)
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
+        // explorer.exe reliably dispatches HTTPS URLs to the default browser (Chrome/Edge) on the first try
+        let res = std::process::Command::new("explorer.exe")
+            .arg(url)
             .creation_flags(0x08000000)
             .spawn();
+        if res.is_err() {
+            let _ = std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", url])
+                .creation_flags(0x08000000)
+                .spawn();
+        }
     }
 }
 

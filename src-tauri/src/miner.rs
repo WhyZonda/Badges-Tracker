@@ -99,30 +99,46 @@ fn is_campaign_finished(
     false
 }
 
-fn drop_progress_for(camp: &Value, inventory: &Value) -> Option<DropProgressLive> {
+fn drop_progress_for(camp: &Value, inventory: &Value, hints: &[String]) -> Option<DropProgressLive> {
     let cid = camp["id"].as_str()?;
     let inv_c = inventory["dropCampaignsInProgress"]
         .as_array()
         .and_then(|a| a.iter().find(|c| c["id"].as_str() == Some(cid)));
     let drops = inv_c.map(TwitchClient::free_drops).unwrap_or_else(|| TwitchClient::free_drops(camp));
-    let mut best: Option<DropProgressLive> = None;
+    let mut matched: Option<DropProgressLive> = None;
+    let mut fallback: Option<DropProgressLive> = None;
     for d in drops {
         let claimed = d["self"]["isClaimed"].as_bool().unwrap_or(false);
         let req = d["requiredMinutesWatched"].as_u64().unwrap_or(0) as u32;
         let cur = d["self"]["currentMinutesWatched"].as_u64().unwrap_or(0) as u32;
         if !claimed && req > 0 {
-            let replace = best.as_ref().map(|b| req > b.required).unwrap_or(true);
-            if replace {
-                let name = d["name"]
-                    .as_str()
-                    .or_else(|| d["benefitEdges"].as_array().and_then(|a| a.first()).and_then(|e| e["benefit"]["name"].as_str()))
-                    .unwrap_or("Дропс")
-                    .to_string();
-                best = Some(DropProgressLive { name, current: cur, required: req });
+            let dname = d["name"].as_str().unwrap_or("");
+            let bname = d["benefitEdges"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|e| e["benefit"]["name"].as_str())
+                .unwrap_or("");
+            let is_badge_benefit = d["benefitEdges"]
+                .as_array()
+                .map(|a| a.iter().any(|e| e["benefit"]["distributionType"].as_str() == Some("BADGE")))
+                .unwrap_or(false);
+            let hay = format!("{} {}", dname, bname).to_lowercase();
+            let hit = !hints.is_empty()
+                && hints.iter().any(|h| {
+                    let hl = h.trim().to_lowercase();
+                    hl.chars().count() >= 4 && hay.contains(&hl)
+                });
+            let name = if !dname.is_empty() { dname } else if !bname.is_empty() { bname } else { "Дропс" }.to_string();
+            let item = DropProgressLive { name, current: cur, required: req };
+            if hit || (is_badge_benefit && matched.is_none()) {
+                matched = Some(item);
+                if hit { break; }
+            } else if fallback.is_none() {
+                fallback = Some(item);
             }
         }
     }
-    best
+    matched.or(fallback)
 }
 
 fn refresh_live_progress(targets: &mut [LiveTarget], inventory: &Value) {
@@ -401,13 +417,14 @@ impl MinerController {
             reason: String,
             camp: Option<&Value>,
             inv: &Value,
+            hints: &[String],
         ) {
             let lg = st.login.to_lowercase();
             if lg == own_login || used_logins.contains(&lg) || targets.len() >= 2 {
                 return;
             }
             used_logins.insert(lg);
-            let dp = camp.and_then(|c| drop_progress_for(c, inv));
+            let dp = camp.and_then(|c| drop_progress_for(c, inv, hints));
             targets.push(LiveTarget {
                 channel_id: st.channel_id,
                 channel_login: st.login,
@@ -444,7 +461,7 @@ impl MinerController {
             if let Ok(list) = streams {
                 if let Some(st) = list.into_iter().next() {
                     let mins = settings.pokemon_today_minutes;
-                    push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "pokemon", format!("Эволюция покемона ({}/20 мин)", mins), None, &Value::Null);
+                    push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "pokemon", format!("Эволюция покемона ({}/20 мин)", mins), None, &Value::Null, &[]);
                     if !targets.is_empty() {
                         return Ok(targets);
                     }
@@ -496,7 +513,7 @@ impl MinerController {
                     if let Ok(list) = streams {
                         if let Some(st) = list.into_iter().next() {
                             let mins = settings.pokemon_today_minutes;
-                            push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "pokemon", format!("Эволюция покемона ({}/20 мин)", mins), None, &inventory);
+                            push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "pokemon", format!("Эволюция покемона ({}/20 мин)", mins), None, &inventory, &[]);
                         }
                     }
                     if targets.is_empty() {
@@ -526,7 +543,9 @@ impl MinerController {
             for camp in matching {
                 if let Some(st) = find_stream_for_campaign(client, &camp, &settings.priority_channels).await {
                     let cname = camp["name"].as_str().unwrap_or("Значок").to_string();
-                    push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "badge", format!("Значок: {}", cname), Some(&camp), &inventory);
+                    let mut hints = vec![badge.title.clone()];
+                    hints.extend(badge.keywords.clone());
+                    push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "badge", format!("Значок: {}", cname), Some(&camp), &inventory, &hints);
                     found_for_badge = true;
                     break;
                 }
@@ -563,7 +582,7 @@ impl MinerController {
                 for camp in matching {
                     if let Some(st) = find_stream_for_campaign(client, &camp, &settings.priority_channels).await {
                         let cname = camp["name"].as_str().unwrap_or("Twitch Drops").to_string();
-                        push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "game_drop", format!("Twitch Drops: {}", cname), Some(&camp), &inventory);
+                        push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "game_drop", format!("Twitch Drops: {}", cname), Some(&camp), &inventory, &[]);
                         found_for_game = true;
                         break;
                     }
@@ -583,7 +602,7 @@ impl MinerController {
             if let Ok(list) = streams {
                 if let Some(st) = list.into_iter().next() {
                     let mins = settings.pokemon_today_minutes;
-                    push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "pokemon", format!("Эволюция покемона ({}/20 мин)", mins), None, &inventory);
+                    push_target(&mut targets, &mut used_logins, &own_login, now_ts, st, "pokemon", format!("Эволюция покемона ({}/20 мин)", mins), None, &inventory, &[]);
                 }
             }
         }
@@ -647,7 +666,7 @@ impl MinerController {
                 failed_logins.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(60));
                 {
                     let mut s = self.store.write().await;
-                    s.runtime.state_label = "Сканирование кампаний, трансляций и значков…".into();
+                    s.runtime.state_label = "Поиск активных трансляций…".into();
                 }
                 self.emit_update();
 
@@ -810,14 +829,6 @@ impl MinerController {
                     }
                     if hls_ok || spade_ok {
                         any_ok = true;
-                    }
-
-                    if send_spade && (hls_ok || spade_ok) {
-                        if let Some(dp) = &mut t.drop_progress {
-                            if dp.current < dp.required {
-                                dp.current += 1;
-                            }
-                        }
                     }
                 }
                 if !ended_logins.is_empty() {

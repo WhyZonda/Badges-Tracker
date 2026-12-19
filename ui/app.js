@@ -684,15 +684,18 @@ function renderWatchingCards(watching, acc) {
       const roleTxt = ROLE_LABELS[t.role] || "Стрим";
       const startedAt = Number(t.started_at || 0);
       let prog = "";
+      const fmtRem = (m) => (m >= 60 ? `${Math.floor(m / 60)} ч ${m % 60} мин` : `${m} мин`);
       if (t.drop_progress && t.drop_progress.required > 0) {
-        prog = `${t.drop_progress.current}/${t.drop_progress.required} мин`;
-        pct = Math.min(100, Math.round((t.drop_progress.current / t.drop_progress.required) * 100));
-        pctText = `${pct}% · ${prog}`;
+        const cur = Number(t.drop_progress.current || 0);
+        const req = Number(t.drop_progress.required || 0);
+        const rem = Math.max(0, req - cur);
+        pct = Math.min(100, Math.round((cur / req) * 100));
+        pctText = rem > 0 ? `Осталось ${fmtRem(rem)} · ${pct}%` : `Готово к получению · 100%`;
       } else if (t.role === "pokemon") {
         const pm = Number(acc?.settings?.pokemon_today_minutes || 0);
-        prog = `${pm}/20 мин`;
+        const rem = Math.max(0, 20 - pm);
         pct = Math.min(100, Math.round((pm / 20) * 100));
-        pctText = `${pct}% · ${prog}`;
+        pctText = rem > 0 ? `Осталось ${fmtRem(rem)} · ${pct}%` : `Готово · 100%`;
       }
       const metaHtml = startedAt > 0
         ? ""

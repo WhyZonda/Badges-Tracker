@@ -1266,15 +1266,24 @@ input:focus { border-color: rgba(255,255,255,0.28); }
   font-weight: 700;
   letter-spacing: -0.03em;
   color: #ffffff;
-  line-height: 1.2;
+  line-height: 34px;
+  height: 34px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .home-stage-live {
-  min-height: 22px;
+  height: 24px;
+  min-height: 24px;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
   gap: 10px;
 }
 
