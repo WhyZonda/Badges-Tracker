@@ -1,13 +1,13 @@
 use chrono::{Local, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use crate::state::{DropProgressLive, LiveTarget, SharedStore, TargetBadge};
-use crate::twitch::{StreamInfo, TwitchClient, TwitchErr};
+use crate::twitch::{ClaimOutcome, StreamInfo, TwitchClient, TwitchErr};
 
 fn utc_today() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
@@ -50,12 +50,41 @@ fn campaign_matches_targets(camp: &Value, targets: &[TargetBadge]) -> bool {
     false
 }
 
+fn is_drop_done(
+    d: &Value,
+    claimed_ids: &HashSet<String>,
+    already_claimed_insts: &HashSet<String>,
+    auto_claim: bool,
+) -> bool {
+    if d["self"]["isClaimed"].as_bool().unwrap_or(false) {
+        return true;
+    }
+    let inst_id = d["self"]["dropInstanceID"].as_str().unwrap_or("");
+    if !inst_id.is_empty() && already_claimed_insts.contains(inst_id) {
+        return true;
+    }
+    let req = d["requiredMinutesWatched"].as_u64().unwrap_or(0);
+    let cur = d["self"]["currentMinutesWatched"].as_u64().unwrap_or(0);
+    if !auto_claim && req > 0 && cur >= req {
+        return true;
+    }
+    let mut ben_ids = Vec::new();
+    for e in d["benefitEdges"].as_array().into_iter().flatten() {
+        if let Some(id) = e["benefit"]["id"].as_str() {
+            ben_ids.push(id);
+        }
+    }
+    !ben_ids.is_empty() && ben_ids.iter().all(|id| claimed_ids.contains(*id))
+}
+
 fn is_campaign_finished(
     camp: &Value,
     inventory: &Value,
     ignored: &[String],
     daily_done: &HashMap<String, String>,
     owned_tokens: &HashSet<String>,
+    already_claimed_insts: &HashSet<String>,
+    auto_claim: bool,
 ) -> bool {
     let cid = camp["id"].as_str().unwrap_or("");
     if !cid.is_empty() {
@@ -70,18 +99,23 @@ fn is_campaign_finished(
     if free_list.is_empty() {
         return true;
     }
-    if let Some(in_prog) = inventory["dropCampaignsInProgress"].as_array() {
-        if let Some(inv_c) = in_prog.iter().find(|c| c["id"].as_str() == Some(cid)) {
-            let inv_free = TwitchClient::free_drops(inv_c);
-            if !inv_free.is_empty() && inv_free.iter().all(|d| d["self"]["isClaimed"].as_bool().unwrap_or(false)) {
-                return true;
-            }
-        }
-    }
     let claimed_ids: HashSet<String> = inventory["gameEventDrops"]
         .as_array()
         .map(|a| a.iter().filter_map(|g| g["id"].as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
+
+    if let Some(in_prog) = inventory["dropCampaignsInProgress"].as_array() {
+        if let Some(inv_c) = in_prog.iter().find(|c| c["id"].as_str() == Some(cid)) {
+            let inv_free = TwitchClient::free_drops(inv_c);
+            if !inv_free.is_empty()
+                && inv_free
+                    .iter()
+                    .all(|d| is_drop_done(d, &claimed_ids, already_claimed_insts, auto_claim))
+            {
+                return true;
+            }
+        }
+    }
     let mut ben_ids = Vec::new();
     let mut ben_names = Vec::new();
     for d in free_list {
@@ -97,6 +131,58 @@ fn is_campaign_finished(
         return true;
     }
     false
+}
+
+fn is_badge_campaign_done(
+    camp: &Value,
+    badge: &TargetBadge,
+    inventory: &Value,
+    already_claimed_insts: &HashSet<String>,
+    auto_claim: bool,
+) -> bool {
+    let cid = camp["id"].as_str().unwrap_or("");
+    let Some(inv_c) = inventory["dropCampaignsInProgress"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["id"].as_str() == Some(cid)))
+    else {
+        return false;
+    };
+    let claimed_ids: HashSet<String> = inventory["gameEventDrops"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|g| g["id"].as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let drops = TwitchClient::free_drops(inv_c);
+    if drops.is_empty() {
+        return false;
+    }
+    let bt_low = badge.title.trim().to_lowercase();
+    let mut matched_badge_drops = Vec::new();
+    for d in &drops {
+        let req = d["requiredMinutesWatched"].as_u64().unwrap_or(0) as u32;
+        let has_badge_edge = d["benefitEdges"]
+            .as_array()
+            .map(|a| a.iter().any(|e| e["benefit"]["distributionType"].as_str() == Some("BADGE")))
+            .unwrap_or(false);
+        let dname = d["name"].as_str().unwrap_or("").to_lowercase();
+        let bname = d["benefitEdges"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|e| e["benefit"]["name"].as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let title_hit = bt_low.chars().count() >= 4
+            && (dname.contains(&bt_low) || bname.contains(&bt_low) || bt_low.contains(&bname) && bname.chars().count() >= 4);
+        let req_hit = badge.required_minutes > 0 && req == badge.required_minutes && has_badge_edge;
+        if title_hit || req_hit || (drops.len() == 1) {
+            matched_badge_drops.push(d);
+        }
+    }
+    if matched_badge_drops.is_empty() {
+        return false;
+    }
+    matched_badge_drops
+        .iter()
+        .all(|d| is_drop_done(d, &claimed_ids, already_claimed_insts, auto_claim))
 }
 
 fn drop_progress_for(camp: &Value, inventory: &Value, hints: &[String], req_hint: u32) -> Option<DropProgressLive> {
@@ -220,6 +306,7 @@ pub struct MinerController {
     pub store: SharedStore,
     pub http: reqwest::Client,
     pub running: Arc<AtomicBool>,
+    pub run_gen: Arc<AtomicU64>,
     pub wakeup: Arc<Notify>,
     pub replan_requested: Arc<AtomicBool>,
     pub app: Option<AppHandle>,
@@ -231,6 +318,7 @@ impl MinerController {
             store,
             http,
             running: Arc::new(AtomicBool::new(false)),
+            run_gen: Arc::new(AtomicU64::new(0)),
             wakeup: Arc::new(Notify::new()),
             replan_requested: Arc::new(AtomicBool::new(false)),
             app,
@@ -267,6 +355,7 @@ impl MinerController {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
+        let my_gen = self.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut s = self.store.write().await;
             s.runtime.running = true;
@@ -278,13 +367,14 @@ impl MinerController {
 
         let ctrl = self.clone();
         tokio::spawn(async move {
-            ctrl.run_loop().await;
+            ctrl.run_loop(my_gen).await;
         });
     }
 
     pub async fn stop(&self) {
+        self.run_gen.fetch_add(1, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
-        self.wakeup.notify_waiters();
+        self.wakeup.notify_one();
         {
             let mut s = self.store.write().await;
             s.runtime.running = false;
@@ -348,7 +438,12 @@ impl MinerController {
         s.add_log(message);
     }
 
-    async fn claim_ready_drops(&self, client: &TwitchClient, inventory: &Value) -> bool {
+    async fn claim_ready_drops(
+        &self,
+        client: &TwitchClient,
+        inventory: &Value,
+        already_claimed_insts: &mut HashSet<String>,
+    ) -> bool {
         let auto_claim = {
             let s = self.store.read().await;
             s.active_account().map(|a| a.settings.auto_claim_drops).unwrap_or(true)
@@ -356,52 +451,92 @@ impl MinerController {
         if !auto_claim {
             return false;
         }
-        let mut any_claimed = false;
+        let mut changed = false;
         for c in inventory["dropCampaignsInProgress"].as_array().into_iter().flatten() {
             let cname = c["name"].as_str().unwrap_or("Twitch Drops");
-            for d in TwitchClient::free_drops(c) {
+            let gname = c["game"]["name"].as_str().unwrap_or("");
+            let free = TwitchClient::free_drops(c);
+            let mut all_claimed_in_c = !free.is_empty();
+            for d in &free {
                 let claimed = d["self"]["isClaimed"].as_bool().unwrap_or(false);
                 let cur = d["self"]["currentMinutesWatched"].as_u64().unwrap_or(0);
                 let req = d["requiredMinutesWatched"].as_u64().unwrap_or(0);
                 let inst_id = d["self"]["dropInstanceID"].as_str().unwrap_or("");
-                if !claimed && req > 0 && cur >= req && !inst_id.is_empty() {
-                    if let Ok(true) = client.claim_drop(inst_id).await {
-                        any_claimed = true;
-                        let dname = d["name"].as_str().unwrap_or("Награда");
-                        let c_low = cname.trim().to_lowercase();
-                        let d_low = dname.trim().to_lowercase();
-                        let mut s = self.store.write().await;
-                        if let Some(acc) = s.active_account_mut() {
-                            acc.stats.drops_claimed += 1;
-                            if c_low.chars().count() >= 4 && !acc.owned_badges_cache.contains(&c_low) {
-                                acc.owned_badges_cache.push(c_low.clone());
+                if claimed || (!inst_id.is_empty() && already_claimed_insts.contains(inst_id)) {
+                    continue;
+                }
+                if req > 0 && cur >= req && !inst_id.is_empty() {
+                    match client.claim_drop(inst_id).await {
+                        Ok(ClaimOutcome::Claimed) => {
+                            already_claimed_insts.insert(inst_id.to_string());
+                            changed = true;
+                            let dname = d["name"].as_str().unwrap_or("Награда");
+                            let c_low = cname.trim().to_lowercase();
+                            let d_low = dname.trim().to_lowercase();
+                            let is_badge_drop = d["benefitEdges"]
+                                .as_array()
+                                .map(|a| a.iter().any(|e| e["benefit"]["distributionType"].as_str() == Some("BADGE")))
+                                .unwrap_or(false);
+                            let mut s = self.store.write().await;
+                            if let Some(acc) = s.active_account_mut() {
+                                acc.stats.drops_claimed += 1;
+                                if c_low.chars().count() >= 4 && !acc.owned_badges_cache.contains(&c_low) {
+                                    acc.owned_badges_cache.push(c_low.clone());
+                                }
+                                if d_low.chars().count() >= 4 && !acc.owned_badges_cache.contains(&d_low) {
+                                    acc.owned_badges_cache.push(d_low.clone());
+                                }
+                                for e in d["benefitEdges"].as_array().into_iter().flatten() {
+                                    if let Some(bn) = e["benefit"]["name"].as_str() {
+                                        let bl = bn.trim().to_lowercase();
+                                        if bl.chars().count() >= 4 && !acc.owned_badges_cache.contains(&bl) {
+                                            acc.owned_badges_cache.push(bl);
+                                        }
+                                    }
+                                }
+                                if is_badge_drop {
+                                    acc.settings.target_badges.retain(|b| {
+                                        let bt = b.title.to_lowercase();
+                                        let matches_c = c_low.chars().count() >= 4 && (bt.contains(&c_low) || c_low.contains(&bt));
+                                        let matches_d = d_low.chars().count() >= 4 && (bt.contains(&d_low) || d_low.contains(&bt));
+                                        let matches_kw = b.keywords.iter().any(|k| {
+                                            let kl = k.trim().to_lowercase();
+                                            kl.chars().count() >= 4 && kl != gname.trim().to_lowercase() && (c_low.contains(&kl) || d_low.contains(&kl))
+                                        });
+                                        !(matches_c || matches_d || matches_kw)
+                                    });
+                                }
                             }
-                            if d_low.chars().count() >= 4 && !acc.owned_badges_cache.contains(&d_low) {
-                                acc.owned_badges_cache.push(d_low.clone());
-                            }
-                            acc.settings.target_badges.retain(|b| {
-                                let bt = b.title.to_lowercase();
-                                let matches_c = c_low.chars().count() >= 4 && (bt.contains(&c_low) || c_low.contains(&bt));
-                                let matches_d = d_low.chars().count() >= 4 && (bt.contains(&d_low) || d_low.contains(&bt));
-                                let matches_kw = b.keywords.iter().any(|k| {
-                                    let kl = k.to_lowercase();
-                                    kl.chars().count() >= 4 && (c_low.contains(&kl) || d_low.contains(&kl))
-                                });
-                                !(matches_c || matches_d || matches_kw)
-                            });
+                            s.data.lifetime_stats.drops_claimed += 1;
+                            let msg = format!("Забрана награда: {} — {}", cname, dname);
+                            s.add_log(&msg);
+                            s.save();
                         }
-                        s.data.lifetime_stats.drops_claimed += 1;
-                        let msg = format!("Забрана награда: {} — {}", cname, dname);
-                        s.add_log(&msg);
-                        s.save();
+                        Ok(ClaimOutcome::AlreadyClaimed) => {
+                            already_claimed_insts.insert(inst_id.to_string());
+                            changed = true;
+                        }
+                        Ok(ClaimOutcome::NotReady) | Err(_) => {
+                            all_claimed_in_c = false;
+                        }
                     }
+                } else {
+                    all_claimed_in_c = false;
                 }
             }
+            if all_claimed_in_c {
+                changed = true;
+            }
         }
-        any_claimed
+        changed
     }
 
-    async fn plan_targets(&self, client: &TwitchClient, skip_logins: &HashSet<String>) -> Result<Vec<LiveTarget>, TwitchErr> {
+    async fn plan_targets(
+        &self,
+        client: &TwitchClient,
+        skip_logins: &HashSet<String>,
+        already_claimed_insts: &mut HashSet<String>,
+    ) -> Result<Vec<LiveTarget>, TwitchErr> {
         let (acc_snap, dev_id) = {
             let s = self.store.read().await;
             let Some(a) = s.active_account() else { return Ok(Vec::new()); };
@@ -480,7 +615,7 @@ impl MinerController {
         }
 
         let (drops, _rewards, inventory) = client.discover_all_campaigns(&extra).await?;
-        self.claim_ready_drops(client, &inventory).await;
+        self.claim_ready_drops(client, &inventory, already_claimed_insts).await;
         let owned_tokens = client.get_owned_badge_tokens().await.unwrap_or_default();
         if !owned_tokens.is_empty() {
             let mut s = self.store.write().await;
@@ -494,12 +629,21 @@ impl MinerController {
         // Ordered queue mode: walk target_badges -> target_game_drops -> auto_pokemon_evo,
         // auto-advancing and removing completed targets as soon as they finish.
         let today = utc_today();
+        let auto_claim = settings.auto_claim_drops;
         let mut active_drops: Vec<Value> = drops
             .iter()
             .filter(|c| {
                 c["status"].as_str() != Some("EXPIRED")
                     && TwitchClient::is_free_campaign(c)
-                    && !is_campaign_finished(c, &inventory, &settings.ignored_campaigns, &settings.daily_completed_campaigns, &owned_tokens)
+                    && !is_campaign_finished(
+                        c,
+                        &inventory,
+                        &settings.ignored_campaigns,
+                        &settings.daily_completed_campaigns,
+                        &owned_tokens,
+                        already_claimed_insts,
+                        auto_claim,
+                    )
             })
             .cloned()
             .collect();
@@ -536,13 +680,17 @@ impl MinerController {
             let single_target = vec![badge.clone()];
             let matching: Vec<Value> = active_drops
                 .iter()
-                .filter(|c| campaign_matches_targets(c, &single_target))
+                .filter(|c| {
+                    campaign_matches_targets(c, &single_target)
+                        && !is_badge_campaign_done(c, badge, &inventory, already_claimed_insts, auto_claim)
+                })
                 .cloned()
                 .collect();
             if matching.is_empty() {
                 let any_in_drops = drops.iter().any(|c| TwitchClient::is_free_campaign(c) && campaign_matches_targets(c, &single_target));
                 if any_in_drops {
                     completed_badge_ids.push(badge.post_id);
+                    skipped_notices.push(format!("Значок «{}» выполнен — перехожу к следующей цели", badge.title));
                 } else {
                     skipped_notices.push(format!("Нет активной трансляции или кампании для «{}» — перехожу к следующей цели", badge.title));
                     no_stream_keys.push(format!("badge:{}", badge.post_id));
@@ -582,6 +730,7 @@ impl MinerController {
                     });
                     if any_in_drops {
                         completed_games.push(game_name.clone());
+                        skipped_notices.push(format!("Дропсы «{}» выполнены — перехожу к следующей цели", game_name));
                     } else {
                         skipped_notices.push(format!("Нет активной трансляции для «{}» — перехожу к следующей цели", game_name));
                         no_stream_keys.push(format!("game:{}", gn_low));
@@ -637,7 +786,7 @@ impl MinerController {
         Ok(targets)
     }
 
-    async fn run_loop(&self) {
+    async fn run_loop(&self, my_gen: u64) {
         struct WatchSession {
             play_session_id: String,
             playlist_url: Option<(String, std::time::Instant)>,
@@ -648,11 +797,12 @@ impl MinerController {
         }
         let mut sessions: HashMap<String, WatchSession> = HashMap::new();
         let mut failed_logins: HashMap<String, std::time::Instant> = HashMap::new();
+        let mut already_claimed_insts: HashSet<String> = HashSet::new();
         let mut last_sync_at = std::time::Instant::now() - std::time::Duration::from_secs(999);
         let mut last_spade_at = std::time::Instant::now();
         let mut last_rotate_at = std::time::Instant::now();
 
-        while self.running.load(Ordering::SeqCst) {
+        while self.running.load(Ordering::SeqCst) && self.run_gen.load(Ordering::SeqCst) == my_gen {
             if self.replan_requested.swap(false, Ordering::SeqCst) {
                 last_sync_at = std::time::Instant::now() - std::time::Duration::from_secs(999);
             }
@@ -671,7 +821,12 @@ impl MinerController {
                 continue;
             };
 
-            if last_sync_at.elapsed() >= std::time::Duration::from_secs(300) {
+            let watching_empty = {
+                let s = self.store.read().await;
+                s.runtime.watching.is_empty()
+            };
+            let sync_interval_secs = if watching_empty { 45 } else { 300 };
+            if last_sync_at.elapsed() >= std::time::Duration::from_secs(sync_interval_secs) {
                 last_sync_at = std::time::Instant::now();
                 failed_logins.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(60));
                 {
@@ -681,18 +836,19 @@ impl MinerController {
                 self.emit_update();
 
                 let skip_set: HashSet<String> = failed_logins.keys().cloned().collect();
-                let mut plan_res = self.plan_targets(&client, &skip_set).await;
+                let mut plan_res = self.plan_targets(&client, &skip_set, &mut already_claimed_insts).await;
                 if let Ok(ref v) = plan_res {
                     if v.is_empty() && !failed_logins.is_empty() {
                         // Only fallback to failed_logins if no other live streamer exists
                         failed_logins.clear();
-                        plan_res = self.plan_targets(&client, &HashSet::new()).await;
+                        plan_res = self.plan_targets(&client, &HashSet::new(), &mut already_claimed_insts).await;
                     }
                 }
 
+                let mut queue_all_done = false;
                 match plan_res {
                     Ok(mut new_targets) => {
-                        if !self.running.load(Ordering::SeqCst) {
+                        if !self.running.load(Ordering::SeqCst) || self.run_gen.load(Ordering::SeqCst) != my_gen {
                             break;
                         }
                         let old_starts: HashMap<String, i64> = {
@@ -706,12 +862,21 @@ impl MinerController {
                         }
                         let mut s = self.store.write().await;
                         s.runtime.watching = new_targets;
-                        s.runtime.state_label = if s.runtime.watching.is_empty() {
-                            "Ожидание (нет активных стримов и дропсов)".into()
+                        let queue_empty = s.active_account().map(|a| {
+                            a.settings.target_badges.is_empty()
+                                && a.settings.target_game_drops.is_empty()
+                                && !a.settings.auto_pokemon_evo
+                        }).unwrap_or(true);
+                        if s.runtime.watching.is_empty() && queue_empty {
+                            queue_all_done = true;
                         } else {
-                            let names: Vec<_> = s.runtime.watching.iter().map(|t| t.channel_display.as_str()).collect();
-                            format!("Фарм: {}", names.join(", "))
-                        };
+                            s.runtime.state_label = if s.runtime.watching.is_empty() {
+                                "Ожидание (нет активных стримов и дропсов)".into()
+                            } else {
+                                let names: Vec<_> = s.runtime.watching.iter().map(|t| t.channel_display.as_str()).collect();
+                                format!("Фарм: {}", names.join(", "))
+                            };
+                        }
                     }
                     Err(TwitchErr::Auth(e)) => {
                         // Try silent token refresh right inside the active miner loop
@@ -746,9 +911,25 @@ impl MinerController {
                         }
                     }
                     Err(TwitchErr::Api(e)) => {
+                        // Retry campaign discovery in 15s instead of waiting full 5 minutes
+                        last_sync_at = std::time::Instant::now() - std::time::Duration::from_secs(285);
                         let mut s = self.store.write().await;
                         s.add_log(format!("Ошибка API Twitch: {}", e));
                     }
+                }
+                if queue_all_done {
+                    self.running.store(false, Ordering::SeqCst);
+                    {
+                        let mut s = self.store.write().await;
+                        s.runtime.running = false;
+                        s.runtime.state_label = "Все цели из очереди выполнены".into();
+                        s.runtime.watching.clear();
+                        s.runtime.no_stream_keys.clear();
+                        s.add_log("Все цели из очереди выполнены");
+                    }
+                    self.emit_update();
+                    self.update_tray_tooltip().await;
+                    break;
                 }
                 self.emit_update();
                 self.update_tray_tooltip().await;
@@ -903,7 +1084,7 @@ impl MinerController {
                 if send_spade {
                     if let Ok(inventory) = client.get_inventory().await {
                         refresh_live_progress(&mut updated_watching, &inventory);
-                        let claimed_now = self.claim_ready_drops(&client, &inventory).await;
+                        let claimed_now = self.claim_ready_drops(&client, &inventory, &mut already_claimed_insts).await;
                         let goal_reached = updated_watching.iter().any(|t| {
                             t.drop_progress
                                 .as_ref()
@@ -916,7 +1097,7 @@ impl MinerController {
                     }
                 }
 
-                if !self.running.load(Ordering::SeqCst) {
+                if !self.running.load(Ordering::SeqCst) || self.run_gen.load(Ordering::SeqCst) != my_gen {
                     break;
                 }
                 {
@@ -950,6 +1131,10 @@ impl MinerController {
                 }
             }
 
+            if last_sync_at.elapsed() >= std::time::Duration::from_secs(300) {
+                continue;
+            }
+
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => {}
                 _ = self.wakeup.notified() => {
@@ -958,5 +1143,66 @@ impl MinerController {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn badge_campaign_done_advances_even_with_extra_campaign_drops() {
+        let camp = json!({
+            "id": "c1",
+            "name": "2026 Grand Finals IV",
+            "timeBasedDrops": [
+                {
+                    "id": "d_badge",
+                    "name": "Frogjolnir Badge",
+                    "requiredMinutesWatched": 120,
+                    "self": { "currentMinutesWatched": 120, "isClaimed": true, "dropInstanceID": "inst1" },
+                    "benefitEdges": [{ "benefit": { "id": "b1", "name": "Marvel Rivals Frogjolnir", "distributionType": "BADGE" } }]
+                },
+                {
+                    "id": "d_extra",
+                    "name": "Extra Spray",
+                    "requiredMinutesWatched": 240,
+                    "self": { "currentMinutesWatched": 120, "isClaimed": false, "dropInstanceID": "inst2" },
+                    "benefitEdges": [{ "benefit": { "id": "b2", "name": "Extra Spray", "distributionType": "DIRECT_ENTITLEMENT" } }]
+                }
+            ]
+        });
+        let inv = json!({ "dropCampaignsInProgress": [camp.clone()], "gameEventDrops": [] });
+        let badge = TargetBadge {
+            post_id: 1,
+            title: "Marvel Rivals Frogjolnir".into(),
+            kind: "free".into(),
+            keywords: vec!["marvel rivals".into()],
+            required_minutes: 120,
+        };
+        assert!(is_badge_campaign_done(&camp, &badge, &inv, &HashSet::new(), true));
+    }
+
+    #[test]
+    fn already_claimed_instance_marks_campaign_finished() {
+        let camp = json!({
+            "id": "c2",
+            "name": "Test Drop",
+            "timeBasedDrops": [
+                {
+                    "id": "d1",
+                    "name": "Drop 1",
+                    "requiredMinutesWatched": 30,
+                    "self": { "currentMinutesWatched": 30, "isClaimed": false, "dropInstanceID": "inst_done" },
+                    "benefitEdges": [{ "benefit": { "id": "b1", "name": "Reward 1", "distributionType": "DIRECT_ENTITLEMENT" } }]
+                }
+            ]
+        });
+        let inv = json!({ "dropCampaignsInProgress": [camp.clone()], "gameEventDrops": [] });
+        let mut already = HashSet::new();
+        assert!(!is_campaign_finished(&camp, &inv, &[], &HashMap::new(), &HashSet::new(), &already, true));
+        already.insert("inst_done".into());
+        assert!(is_campaign_finished(&camp, &inv, &[], &HashMap::new(), &HashSet::new(), &already, true));
     }
 }

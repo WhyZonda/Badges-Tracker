@@ -316,7 +316,7 @@ pub async fn svc_skip_current_drop(ctx: &AppCtx) -> Result<(), String> {
             s.add_log(format!("Дропс пропущен: {}", cid_val));
         }
     }
-    ctx.miner.wakeup.notify_waiters();
+    ctx.miner.wakeup.notify_one();
     Ok(())
 }
 
@@ -471,12 +471,12 @@ pub async fn svc_toggle_target_badge(ctx: &AppCtx, badge: TargetBadge) -> Result
     if should_start {
         ctx.miner.start().await;
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     } else if should_stop {
         ctx.miner.stop().await;
     } else {
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     }
     Ok(())
 }
@@ -499,7 +499,7 @@ pub async fn svc_clear_target_badges(ctx: &AppCtx) -> Result<(), String> {
         ctx.miner.stop().await;
     } else {
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     }
     Ok(())
 }
@@ -572,12 +572,12 @@ pub async fn svc_start_game_drop(ctx: &AppCtx, game_name: &str) -> Result<(), St
     if should_start {
         ctx.miner.start().await;
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     } else if should_stop {
         ctx.miner.stop().await;
     } else {
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     }
     Ok(())
 }
@@ -619,7 +619,7 @@ pub async fn svc_remove_queue_item(ctx: &AppCtx, kind: &str, id: &str) -> Result
         ctx.miner.stop().await;
     } else {
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     }
     Ok(())
 }
@@ -769,7 +769,7 @@ pub async fn svc_save_streamer(
         acc.settings.sync_streamer_lists();
         s.save();
     }
-    ctx.miner.wakeup.notify_waiters();
+    ctx.miner.wakeup.notify_one();
     Ok(())
 }
 
@@ -793,7 +793,7 @@ pub async fn svc_update_streamer(
         acc.settings.sync_streamer_lists();
         s.save();
     }
-    ctx.miner.wakeup.notify_waiters();
+    ctx.miner.wakeup.notify_one();
     Ok(())
 }
 
@@ -807,7 +807,7 @@ pub async fn svc_delete_streamer(ctx: &AppCtx, login: &str) -> Result<(), String
             s.save();
         }
     }
-    ctx.miner.wakeup.notify_waiters();
+    ctx.miner.wakeup.notify_one();
     Ok(())
 }
 
@@ -886,7 +886,7 @@ pub async fn svc_update_settings(ctx: &AppCtx, patch: SettingsPatch) -> Result<(
     if should_start_miner {
         ctx.miner.start().await;
         ctx.miner.replan_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-        ctx.miner.wakeup.notify_waiters();
+        ctx.miner.wakeup.notify_one();
     } else if should_stop_miner {
         ctx.miner.stop().await;
     }
@@ -965,7 +965,7 @@ pub async fn svc_switch_twitch_account(ctx: &AppCtx, user_id: &str) -> Result<()
         s.save();
     }
     drop(s);
-    ctx.miner.wakeup.notify_waiters();
+    ctx.miner.wakeup.notify_one();
     Ok(())
 }
 

@@ -114,6 +114,13 @@ pub struct TwitchClient {
     integrity: Arc<RwLock<Option<(String, Instant)>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    Claimed,
+    AlreadyClaimed,
+    NotReady,
+}
+
 impl TwitchClient {
     pub fn new(http: reqwest::Client, access_token: Option<String>, device_id: String) -> Self {
         let session_id = format!("{:016x}", rand::random::<u64>());
@@ -607,10 +614,14 @@ impl TwitchClient {
         Ok(toks)
     }
 
-    pub async fn claim_drop(&self, drop_instance_id: &str) -> Result<bool, TwitchErr> {
+    pub async fn claim_drop(&self, drop_instance_id: &str) -> Result<ClaimOutcome, TwitchErr> {
         let res = self.gql_persisted("ClaimDrop", json!({ "input": { "dropInstanceID": drop_instance_id } })).await?;
         let status = res["data"]["claimDropRewards"]["status"].as_str().unwrap_or("");
-        Ok(matches!(status, "ELIGIBLE_FOR_ALL" | "DROP_INSTANCE_ALREADY_CLAIMED"))
+        Ok(match status {
+            "ELIGIBLE_FOR_ALL" => ClaimOutcome::Claimed,
+            "DROP_INSTANCE_ALREADY_CLAIMED" => ClaimOutcome::AlreadyClaimed,
+            _ => ClaimOutcome::NotReady,
+        })
     }
 
     pub async fn claim_channel_points(&self, login: &str) -> Result<u32, TwitchErr> {
